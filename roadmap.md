@@ -1,6 +1,8 @@
 # Migration roadmap
 
-- [ ] Inspect archive capabilities, routes, data/auth providers, and secret names without exposing credentials.
-- [ ] Integrate the provided Masti Basen experience and required backend behavior into Lovable Cloud.
-- [ ] Verify build, tests, and key user flows; keep missing records/provider credentials explicitly pending.
-- [ ] Confirm the requested public URL, publish if available, and report any external blocker.
+- [x] Inspect the archive and exclude its `.env` and unfiltered records.
+- [x] Copy the existing MastiBase interface, API/server code, and video-encoder assets without changing the product design.
+- [x] Create the app-state store and private upload bucket in Lovable Cloud.
+- [ ] Move account sign-in and role checks to Cloud Auth; profile schema awaits the user's choice.
+- [ ] Verify key flows and request existing records/media exports if the user wants them migrated.
+- [ ] Confirm the public URL and publish; URL selection awaits the user's answer.

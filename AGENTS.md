@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project architecture
+
+- Keep the migrated MastiBase UI in `src/legacy-app` and route compatibility APIs through TanStack server routes into `src/server/legacy`; this preserves the source API surface while isolating tests from hosted data.
