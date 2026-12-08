@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { MediaFile, ApiKey, MediaType } from '../types.js';
-import { supabase } from '@/integrations/supabase/client';
+import { auth } from '@/lib/firebase';
 import { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, normalizeClientMediaUrl, toAbsoluteShareUrl, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL } from '../utils/apiUrl.js';
 
 export { apiUrl, getApiBaseUrl, setCustomServerUrl, getEffectiveApiBaseUrl, testServerConnection, normalizeClientMediaUrl, toAbsoluteShareUrl, DEFAULT_MASTI_API_KEY, DEFAULT_MASTI_CLOUD_URL, MASTER_ADMIN_EMAIL };
@@ -13,10 +13,24 @@ const refreshMastiTokenFromCloud = async (): Promise<string | null> => {
 
   activeTokenRefreshPromise = (async () => {
     try {
-      const { data, error } = await supabase.auth.refreshSession();
-      if (!error && data.session?.access_token) {
-        localStorage.setItem('mb_token', data.session.access_token);
-        return data.session.access_token;
+      const currentUser = auth.currentUser;
+      if (!currentUser) return null;
+      const freshFirebaseToken = await currentUser.getIdToken(true);
+      const syncRes = await fetch(apiUrl('/api/auth/firebase-login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          firebaseIdToken: freshFirebaseToken,
+          firebaseUid: currentUser.uid,
+          email: currentUser.email || undefined,
+          name: currentUser.displayName || undefined,
+        }),
+      });
+      const syncData = await syncRes.json().catch(() => null);
+      const nextToken = syncData?.token || freshFirebaseToken;
+      if (nextToken) {
+        localStorage.setItem('mb_token', nextToken);
+        return nextToken;
       }
     } catch {
       // Ignore silent refresh failure cleanly
