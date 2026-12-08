@@ -54,7 +54,7 @@ router.post('/register', (req, res) => {
     const token = jwt.sign(
       { id: newUser.id, email: newUser.email, role: newUser.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.status(201).json({
@@ -115,7 +115,7 @@ router.post('/login', (req, res) => {
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.json({
@@ -172,7 +172,7 @@ router.post('/google', async (req, res) => {
     const token = jwt.sign(
       { id: user.id, firebaseUid: user.firebaseUid, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.json({
@@ -235,7 +235,7 @@ router.post('/phone', async (req, res) => {
     const token = jwt.sign(
       { id: user.id, firebaseUid: user.firebaseUid, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.json({
@@ -353,7 +353,7 @@ router.post('/email-sync', optionalAuth, async (req: AuthenticatedRequest, res: 
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.json({
@@ -438,7 +438,7 @@ router.post('/masti-user', authenticate, (req: AuthenticatedRequest, res: Respon
     followersCount: followersCount !== undefined && Number.isFinite(Number(followersCount)) ? Number(followersCount) : undefined,
     followingCount: followingCount !== undefined && Number.isFinite(Number(followingCount)) ? Number(followingCount) : undefined,
   });
-  const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, getJwtSecret(), { expiresIn: '365d' });
+  const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, getJwtSecret(), { expiresIn: '3650d' });
   return res.json({
     success: true,
     token,
@@ -549,7 +549,7 @@ router.post('/firebase-login', optionalAuth, async (req: AuthenticatedRequest, r
     const authToken = jwt.sign(
       { id: user.id, firebaseUid: user.firebaseUid, email: user.email, role: user.role },
       getJwtSecret(),
-      { expiresIn: '365d' }
+      { expiresIn: '3650d' }
     );
 
     return res.json({
@@ -602,7 +602,7 @@ router.get('/quick-key', authenticate, (req: AuthenticatedRequest, res: Response
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
   const apiKey = req.user.apiKey || '';
-  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-baseo.lovable.app';
 
   return res.json({
     success: true,
@@ -625,9 +625,20 @@ router.get('/me', authenticate, (req: AuthenticatedRequest, res: Response) => {
 
   const synced = db.getUserSyncedProfile(req.user.id);
   const syncedUser = synced?.user;
+  const freshToken = jwt.sign(
+    {
+      id: req.user.id,
+      ...(req.user.firebaseUid ? { firebaseUid: req.user.firebaseUid } : {}),
+      email: req.user.email,
+      role: req.user.role,
+    },
+    getJwtSecret(),
+    { expiresIn: '3650d' }
+  );
 
   return res.json({
     success: true,
+    token: freshToken,
     user: {
       id: req.user.id,
       firebaseUid: req.user.firebaseUid,

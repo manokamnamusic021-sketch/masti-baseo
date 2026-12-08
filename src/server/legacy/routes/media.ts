@@ -717,6 +717,16 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
+    if (item.mediaType === 'video' && item.storedName && !item.storedName.startsWith('external_')) {
+      const eligible = item.width && item.height
+        ? REAL_QUALITY_LEVELS.filter((q) => Math.min(item.width!, item.height!) >= parseInt(q, 10))
+        : [...REAL_QUALITY_LEVELS];
+      const missingAny = eligible.some((q) => !item.qualityFiles?.[q] || !item.hlsFiles?.[q]?.playlist);
+      if ((missingAny || item.qualityStatus === 'pending' || item.qualityStatus === 'failed') && typeof (req as any)._scheduleAutoQuality === 'function') {
+        (req as any)._scheduleAutoQuality(item.id);
+      }
+    }
+
     return res.json({
       success: true,
       data: enrichMediaItem(item, req)
@@ -740,6 +750,15 @@ router.get('/stream/:id', optionalAuth, (req: AuthenticatedRequest, res: Respons
     }
     if (item.visibility === 'private' && req.user?.role !== 'admin' && item.userId !== req.user?.id) {
       return res.status(403).json({ success: false, error: 'Access denied: Private media file' });
+    }
+    if (item.mediaType === 'video' && item.storedName && !item.storedName.startsWith('external_')) {
+      const eligible = item.width && item.height
+        ? REAL_QUALITY_LEVELS.filter((q) => Math.min(item.width!, item.height!) >= parseInt(q, 10))
+        : [...REAL_QUALITY_LEVELS];
+      const missingAny = eligible.some((q) => !item.qualityFiles?.[q] || !item.hlsFiles?.[q]?.playlist);
+      if (missingAny && typeof (req as any)._scheduleAutoQuality === 'function') {
+        (req as any)._scheduleAutoQuality(item.id);
+      }
     }
 
     const quality = normalizeQuality((req.query.quality as string) || 'auto');
@@ -842,12 +861,56 @@ router.post('/:id/quality-status', authenticate, (req: AuthenticatedRequest, res
   if (!req.user || (!isAdmin && item.userId !== req.user.id)) {
     return res.status(403).json({ success: false, error: 'Not allowed' });
   }
-  const status = req.body?.status === 'failed' ? 'failed' : 'ready';
+  const status = req.body?.status === 'failed' ? 'failed' : req.body?.status === 'pending' ? 'pending' : 'ready';
   const updated = db.updateMediaFile(item.id, {
     qualityStatus: status,
     sourceShortSide: Number(req.body?.sourceShortSide) || undefined
   } as any);
   return res.json({ success: true, data: enrichMediaItem(updated, req) });
+});
+
+// 4.3b Trigger automatic server-side quality + HLS encoding if available
+router.post('/:id/auto-quality', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const item = db.getMediaById(req.params.id);
+  if (!item || item.mediaType !== 'video') {
+    return res.status(404).json({ success: false, error: 'Video not found' });
+  }
+  const isAdmin = req.user?.role === 'admin';
+  if (!req.user || (!isAdmin && item.userId !== req.user.id)) {
+    return res.status(403).json({ success: false, error: 'Not allowed' });
+  }
+  if (!item.storedName || item.storedName.startsWith('external_')) {
+    return res.json({
+      success: true,
+      serverEncoderAvailable: false,
+      scheduled: false,
+      active: false,
+      data: enrichMediaItem(item, req),
+    });
+  }
+  const serverEncoderAvailable =
+    typeof (req as any)._isServerAutoQualityAvailable === 'function'
+      ? Boolean((req as any)._isServerAutoQualityAvailable())
+      : false;
+  let scheduled = false;
+  let activeItem = item;
+  if (serverEncoderAvailable && typeof (req as any)._scheduleAutoQuality === 'function') {
+    if (item.qualityStatus === 'failed') {
+      activeItem = db.updateMediaFile(item.id, { qualityStatus: 'pending' } as any) || item;
+    }
+    scheduled = Boolean((req as any)._scheduleAutoQuality(item.id, { force: true }));
+  }
+  const active =
+    typeof (req as any)._isServerAutoQualityActive === 'function'
+      ? Boolean((req as any)._isServerAutoQualityActive(item.id))
+      : scheduled;
+  return res.json({
+    success: true,
+    serverEncoderAvailable,
+    scheduled,
+    active,
+    data: enrichMediaItem(activeItem, req),
+  });
 });
 
 // 4.4 Save HLS media playlist (.m3u8) + 2s segments (.ts / .m4s / init.mp4) for a quality variant

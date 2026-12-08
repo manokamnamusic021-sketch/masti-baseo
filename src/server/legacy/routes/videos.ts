@@ -522,6 +522,15 @@ router.get('/:id', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
     if (video.visibility === 'private' && req.user?.role !== 'admin' && video.userId !== req.user?.id) {
       return res.status(403).json({ success: false, error: 'Access denied: Private video' });
     }
+    if (video.storedName && !video.storedName.startsWith('external_')) {
+      const eligible = video.width && video.height
+        ? REAL_QUALITY_LEVELS.filter((q) => Math.min(video.width!, video.height!) >= parseInt(q, 10))
+        : [...REAL_QUALITY_LEVELS];
+      const missingAny = eligible.some((q) => !video.qualityFiles?.[q] || !video.hlsFiles?.[q]?.playlist);
+      if ((missingAny || video.qualityStatus === 'pending' || video.qualityStatus === 'failed') && typeof (req as any)._scheduleAutoQuality === 'function') {
+        (req as any)._scheduleAutoQuality(video.id);
+      }
+    }
 
     const creator = db.findUserByIdentifier(video.userId) || db.findUserByEmail(video.userEmail || '');
     const counts = db.getMediaEngagementCounts(video.id);
@@ -602,7 +611,7 @@ router.post('/:id/quality/:quality', authenticate, async (req: AuthenticatedRequ
   }
 });
 
-// POST /api/videos/:id/quality-status - Mark quality generation ready or failed
+// POST /api/videos/:id/quality-status - Mark quality generation ready, pending, or failed
 router.post('/:id/quality-status', authenticate, (req: AuthenticatedRequest, res: Response) => {
   const item = db.getMediaById(req.params.id);
   if (!item) return res.status(404).json({ success: false, error: 'Video not found' });
@@ -610,7 +619,7 @@ router.post('/:id/quality-status', authenticate, (req: AuthenticatedRequest, res
   if (!req.user || (!isAdmin && item.userId !== req.user.id)) {
     return res.status(403).json({ success: false, error: 'Not allowed' });
   }
-  const status = req.body?.status === 'failed' ? 'failed' : 'ready';
+  const status = req.body?.status === 'failed' ? 'failed' : req.body?.status === 'pending' ? 'pending' : 'ready';
   const updated = db.updateMediaFile(item.id, {
     qualityStatus: status,
     sourceShortSide: Number(req.body?.sourceShortSide) || undefined
@@ -618,6 +627,47 @@ router.post('/:id/quality-status', authenticate, (req: AuthenticatedRequest, res
   const baseUrl = getBaseUrl(req);
   const { qualities, qualityUrls } = buildQualityOptions(updated.id, baseUrl, updated.width, updated.height, updated.qualityFiles, updated.hlsFiles);
   return res.json({ success: true, data: { ...updated, qualities, qualityUrls, ...buildAdaptiveStreamMeta(updated, baseUrl) } });
+});
+
+// POST /api/videos/:id/auto-quality - Trigger server-side automatic quality + HLS encoding if available
+router.post('/:id/auto-quality', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const item = db.getMediaById(req.params.id);
+  if (!item || item.mediaType !== 'video') {
+    return res.status(404).json({ success: false, error: 'Video not found' });
+  }
+  const isAdmin = req.user?.role === 'admin';
+  if (!req.user || (!isAdmin && item.userId !== req.user.id)) {
+    return res.status(403).json({ success: false, error: 'Not allowed' });
+  }
+  const baseUrl = getBaseUrl(req);
+  if (!item.storedName || item.storedName.startsWith('external_')) {
+    const { qualities, qualityUrls } = buildQualityOptions(item.id, baseUrl, item.width, item.height, item.qualityFiles, item.hlsFiles);
+    return res.json({
+      success: true,
+      serverEncoderAvailable: false,
+      scheduled: false,
+      data: { ...item, qualities, qualityUrls, ...buildAdaptiveStreamMeta(item, baseUrl) },
+    });
+  }
+  const serverEncoderAvailable =
+    typeof (req as any)._isServerAutoQualityAvailable === 'function'
+      ? Boolean((req as any)._isServerAutoQualityAvailable())
+      : false;
+  let scheduled = false;
+  let activeItem = item;
+  if (serverEncoderAvailable && typeof (req as any)._scheduleAutoQuality === 'function') {
+    if (item.qualityStatus === 'failed') {
+      activeItem = db.updateMediaFile(item.id, { qualityStatus: 'pending' } as any) || item;
+    }
+    scheduled = Boolean((req as any)._scheduleAutoQuality(item.id, { force: true }));
+  }
+  const { qualities, qualityUrls } = buildQualityOptions(activeItem.id, baseUrl, activeItem.width, activeItem.height, activeItem.qualityFiles, activeItem.hlsFiles);
+  return res.json({
+    success: true,
+    serverEncoderAvailable,
+    scheduled,
+    data: { ...activeItem, qualities, qualityUrls, ...buildAdaptiveStreamMeta(activeItem, baseUrl) },
+  });
 });
 
 // POST /api/videos/:id/hls/:quality - Save HLS playlist & segments for a video quality variant
