@@ -212,6 +212,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const { user } = useAuth();
   const { showToast } = useToast();
   const currentMediaRef = useRef<MediaFile | null>(media);
+  const autoTriggeredIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     currentMediaRef.current = media;
@@ -323,6 +324,83 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     shouldAutoPlayRef.current = Boolean(media?.id);
   }, [media?.id]);
 
+  // Automatically trigger & live-poll missing qualities + HLS when a video is opened
+  useEffect(() => {
+    const target = currentMediaRef.current || media;
+    if (!target?.id) return;
+    const isExt = !target.storedName || target.storedName.startsWith('external_');
+    if (isExt) return;
+
+    const effW = target.width || videoDimensions?.width || 0;
+    const effH = target.height || videoDimensions?.height || 0;
+    const effShort = target.sourceShortSide || (effW > 0 && effH > 0 ? Math.min(effW, effH) : 0);
+    if (effShort > 0 && effShort < 260) return;
+
+    const eligibleQuals = (['260p', '360p', '460p', '720p', '1080p'] as const).filter(
+      q => effShort === 0 || parseInt(q, 10) <= effShort
+    );
+    const hasMissing = eligibleQuals.some(
+      q => !target.qualityUrls?.[q] || !target.hlsFiles?.[q]?.playlist
+    ) || !(target.hlsMasterUrl || target.hlsUrl);
+
+    if (!hasMissing) {
+      setEncodingProgress(null);
+      return;
+    }
+
+    let cancelled = false;
+    const canManage = Boolean(user && (user.role === 'admin' || user.id === target.userId));
+
+    if (canManage && !autoTriggeredIdsRef.current.has(target.id)) {
+      autoTriggeredIdsRef.current.add(target.id);
+      setEncodingProgress('Qualities aur HLS automatic ban rahi hain…');
+      void api.triggerAutoQuality(target.id).then((res) => {
+        if (cancelled || currentMediaRef.current?.id !== target.id) return;
+        if (res?.data) {
+          const updated = res.data as MediaFile;
+          currentMediaRef.current = updated;
+          setCurrentMedia(updated);
+          onMediaUpdated?.(updated);
+        }
+        if (!res?.success || res.serverEncoderAvailable === false) {
+          setEncodingProgress(null);
+        }
+      }).catch(() => {
+        if (!cancelled && currentMediaRef.current?.id === target.id) {
+          setEncodingProgress(null);
+        }
+      });
+    }
+
+    const pollTimer = window.setInterval(() => {
+      void api.getMediaById(target.id).then((res) => {
+        if (cancelled || !res?.success || !res.data || currentMediaRef.current?.id !== target.id) return;
+        const fresh = res.data as MediaFile;
+        currentMediaRef.current = fresh;
+        setCurrentMedia(fresh);
+        onMediaUpdated?.(fresh);
+        const fW = fresh.width || videoDimensions?.width || 0;
+        const fH = fresh.height || videoDimensions?.height || 0;
+        const fShort = fresh.sourceShortSide || (fW > 0 && fH > 0 ? Math.min(fW, fH) : 0);
+        const fEligible = (['260p', '360p', '460p', '720p', '1080p'] as const).filter(
+          q => fShort === 0 || parseInt(q, 10) <= fShort
+        );
+        const stillMissing = fEligible.some(
+          q => !fresh.qualityUrls?.[q] || !fresh.hlsFiles?.[q]?.playlist
+        ) || !(fresh.hlsMasterUrl || fresh.hlsUrl);
+        if (!stillMissing || fresh.qualityStatus === 'failed') {
+          setEncodingProgress(null);
+          window.clearInterval(pollTimer);
+        }
+      }).catch(() => {});
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
+    };
+  }, [media?.id, user?.id, user?.role, videoDimensions?.width, videoDimensions?.height, activeItem?.qualityStatus]);
+
   // Keep current playback position & playing state when MP4 fallback resolution switches automatically on 4G <-> 5G
   useEffect(() => {
     if (!activeItem?.id || useHlsEngine) {
@@ -379,7 +457,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         maxMaxBufferLength: 32,
         backBufferLength: 10,
         maxBufferSize: 30 * 1000 * 1000,
-        startLevel: -1,
+        startLevel: (dataSaverEnabled || networkSnapshot.tier !== 'fast') ? 0 : -1,
+        testBandwidth: false,
         startFragPrefetch: true,
         fragLoadingMaxRetry: 4,
         manifestLoadingMaxRetry: 3,
@@ -971,7 +1050,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleQualityChange = (newQuality: VideoQualityLevel | 'auto') => {
     if (newQuality !== 'auto' && !activeItem?.qualityUrls?.[newQuality]) {
-      showToast('info', 'Yeh quality abhi tayyar nahi', `${newQuality} ki alag video file abhi nahi bani, isliye video ki chalti quality nahi badli. Owner ya admin “Asli qualities banao / retry” dabakar ise bana sakte hain.`);
+      showToast('info', 'Yeh quality abhi taiyar ho rahi hai', `${newQuality} ki alag video file abhi automatic ban rahi hai; kuch hi seconds mein taiyar ho jayegi.`);
       return;
     }
     if (newQuality === selectedQuality) {
@@ -1269,6 +1348,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             <video
               ref={videoRef}
               key={activeItem?.id || 'video-stream'}
+              poster={activeItem?.posterUrl ? resolveMediaUrl(activeItem.posterUrl) : undefined}
               src={useHlsEngine ? undefined : (activeVideoUrl?.trim() || undefined)}
               muted={isMuted}
               autoPlay
@@ -1656,7 +1736,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                             { q: '460p', label: '460p Standard', desc: '854×460 • Balanced Medium Quality' },
                             { q: '360p', label: '360p Low Quality', desc: '640×360 • Data Saver & Fast Play' },
                             { q: '260p', label: '260p Super Saver', desc: '426×260 • 2G/3G Slow Net Saver' }
-                          ].map(item => {
+                          ].filter(item => {
+                            if (item.q === 'auto') return true;
+                            const effShort = activeItem?.sourceShortSide || (w > 0 && h > 0 ? Math.min(w, h) : 0);
+                            return effShort === 0 || parseInt(item.q, 10) <= effShort || Boolean(activeItem?.qualityUrls?.[item.q]);
+                          }).map(item => {
                             const isCurrent = selectedQuality === item.q || 
                               (item.q === '1080p' && selectedQuality === 'high') ||
                               (item.q === '360p' && selectedQuality === 'low');
@@ -1888,51 +1972,60 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-1.5">
-                {[
+              {(() => {
+                const effShort = activeItem.sourceShortSide || (w > 0 && h > 0 ? Math.min(w, h) : 0);
+                const qualityCards = [
                   { q: 'auto', label: 'Auto', res: 'Adaptive HLS' },
                   { q: '1080p', label: '1080p', res: 'Full HD' },
                   { q: '720p', label: '720p', res: 'HD' },
                   { q: '460p', label: '460p', res: '480p SD' },
                   { q: '360p', label: '360p', res: 'Saver' },
                   { q: '260p', label: '260p', res: 'Super Saver' }
-                ].map((item) => (
-                  <Button
-                    key={item.q}
-                    type="button"
-                    variant="outline"
-                    onClick={() => handleQualityChange(item.q as any)}
-                    className={`h-12 px-2 text-center flex flex-col items-center justify-center ${
-                      selectedQuality === item.q ? 'border-purple-500 bg-purple-950/50 text-white' : ''
-                    }`}
-                  >
-                    <span className="text-xs font-bold leading-tight">{item.label}</span>
-                    <span className="text-[9px] leading-tight mt-0.5">{item.q === 'auto' ? 'HLS Auto' : activeItem.qualityUrls?.[item.q] ? 'Taiyar' : 'Abhi nahi bani'}</span>
-                  </Button>
-                ))}
-              </div>
+                ].filter(item =>
+                  item.q === 'auto' ||
+                  effShort === 0 ||
+                  parseInt(item.q, 10) <= effShort ||
+                  Boolean(activeItem.qualityUrls?.[item.q])
+                );
+                const hasPendingEligible = qualityCards.some(
+                  item => item.q !== 'auto' && (!activeItem.qualityUrls?.[item.q] || !activeItem.hlsFiles?.[item.q]?.playlist)
+                );
+                return (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {qualityCards.map((item) => (
+                        <Button
+                          key={item.q}
+                          type="button"
+                          variant="outline"
+                          onClick={() => handleQualityChange(item.q as any)}
+                          className={`h-12 px-2 text-center flex flex-col items-center justify-center ${
+                            selectedQuality === item.q ? 'border-purple-500 bg-purple-950/50 text-white' : ''
+                          }`}
+                        >
+                          <span className="text-xs font-bold leading-tight">{item.label}</span>
+                          <span className="text-[9px] leading-tight mt-0.5">
+                            {item.q === 'auto'
+                              ? 'HLS Auto'
+                              : activeItem.qualityUrls?.[item.q]
+                              ? 'Taiyar'
+                              : 'Ban rahi hai…'}
+                          </span>
+                        </Button>
+                      ))}
+                    </div>
 
-              {(user?.role === 'admin' || user?.id === activeItem.userId) && (
-                <Button variant="outline" size="sm" disabled={!!encodingProgress} className="w-full" onClick={async () => {
-                  const id = activeItem.id;
-                  setEncodingProgress('Original video download ho raha hai…');
-                  try {
-                    const updated = await api.generateQualities(activeItem, undefined, ({ quality, percent }) => {
-                      setEncodingProgress(`${quality} ban rahi hai ${percent}%`);
-                    });
-                    setCurrentMedia(previous => previous?.id === id ? updated : previous);
-                    onMediaUpdated?.(updated);
-                    showToast('success', 'Real qualities & HLS ready', 'Original resolution tak ki alag MP4 & HLS segments save ho gayi hain.');
-                  } catch (error: any) {
-                    showToast('error', 'Quality generation incomplete', error.message);
-                    const refreshed = await api.getMediaById(id).catch(() => null);
-                    if (refreshed?.success) setCurrentMedia(previous => previous?.id === id ? refreshed.data : previous);
-                  } finally { setEncodingProgress(null); }
-                }}>
-                  <RefreshCw className={encodingProgress ? 'animate-spin' : ''} />
-                  {encodingProgress || 'Asli qualities + HLS banao / retry'}
-                </Button>
-              )}
+                    {!isExternalMedia && (encodingProgress || hasPendingEligible) && (
+                      <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-purple-950/30 border border-purple-800/40 text-[10px] text-purple-200 font-medium">
+                        <RefreshCw className="w-3 h-3 animate-spin text-purple-400 shrink-0" />
+                        <span className="truncate">
+                          {encodingProgress || 'Qualities aur HLS automatic ban rahi hain…'}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               <div className="pt-1 flex items-center justify-between text-[11px] text-slate-400">
                 <span>HLS Master Playlist:</span>

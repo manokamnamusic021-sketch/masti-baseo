@@ -147,7 +147,7 @@ export const ApiDocsAndKeys: React.FC = () => {
   };
 
   const defaultLiveOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://masti-basen.lovable.app';
+    typeof window !== 'undefined' ? window.location.origin : 'https://masti-baseo.lovable.app';
 
   const [customServerUrl, setCustomServerUrl] = useState<string>(() => {
     if (typeof window !== 'undefined') {
@@ -155,17 +155,20 @@ export const ApiDocsAndKeys: React.FC = () => {
       if (
         !saved ||
         saved.includes('replit.app') ||
+        saved.includes('replit.dev') ||
         saved.includes('rajkalifacts') ||
-        saved.includes('masti-base.lovable.app')
+        saved.includes('masti-base.lovable.app') ||
+        saved.includes('masti-basen.lovable.app')
       ) {
-        if (localStorage.getItem('mb_custom_server_url')?.includes('masti-base.lovable.app')) {
+        const savedCustom = localStorage.getItem('mb_custom_server_url');
+        if (savedCustom?.includes('masti-base.lovable.app') || savedCustom?.includes('masti-basen.lovable.app')) {
           localStorage.removeItem('mb_custom_server_url');
         }
         return defaultLiveOrigin;
       }
       return saved;
     }
-    return 'https://masti-basen.lovable.app';
+    return 'https://masti-baseo.lovable.app';
   });
 
   const handleServerUrlChange = (val: string) => {
@@ -178,8 +181,10 @@ export const ApiDocsAndKeys: React.FC = () => {
   const defaultLocalHost = defaultLiveOrigin;
   const currentHost = (
     customServerUrl.includes('replit.app') ||
+    customServerUrl.includes('replit.dev') ||
     customServerUrl.includes('rajkalifacts') ||
-    customServerUrl.includes('masti-base.lovable.app')
+    customServerUrl.includes('masti-base.lovable.app') ||
+    customServerUrl.includes('masti-basen.lovable.app')
       ? defaultLocalHost
       : customServerUrl.trim()
   ) || defaultLocalHost;
@@ -596,9 +601,9 @@ def upload_user_video(file_path, user_email, name="Masti Creator"):
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => handleServerUrlChange('https://masti-basen.lovable.app')}
+              onClick={() => handleServerUrlChange('https://masti-baseo.lovable.app')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all ${
-                customServerUrl === 'https://masti-basen.lovable.app'
+                customServerUrl === 'https://masti-baseo.lovable.app'
                   ? 'bg-indigo-600 text-white border-indigo-500'
                   : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
               }`}

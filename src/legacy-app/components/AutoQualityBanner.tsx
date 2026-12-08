@@ -71,8 +71,8 @@ export const AutoQualityBanner: React.FC<AutoQualityBannerProps> = ({
 
             <p className="text-[11px] text-slate-300 mt-0.5 truncate">
               {activeJob
-                ? `${activeJob.quality} MP4 ban rahi hai — ${activeJob.percent}%`
-                : `Ready: ${stats.readyCount} • Pending: ${stats.pendingCount}${stats.failedCount > 0 ? ` • Failed: ${stats.failedCount}` : ''}`}
+                ? `${activeJob.quality} MP4 + HLS ban rahi hai — ${activeJob.percent}%`
+                : `Ready: ${stats.readyCount} • Auto-building: ${stats.pendingCount}`}
             </p>
           </div>
         </div>
@@ -86,28 +86,6 @@ export const AutoQualityBanner: React.FC<AutoQualityBannerProps> = ({
             {autoEnabled ? <Pause className="w-3.5 h-3.5 text-amber-400" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
             <span>{autoEnabled ? 'Pause Auto' : 'Resume Auto'}</span>
           </button>
-
-          {stats.pendingCount > 0 && !activeJob && (
-            <button
-              type="button"
-              onClick={onBuildPendingNow}
-              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Build Pending ({stats.pendingCount})</span>
-            </button>
-          )}
-
-          {stats.failedCount > 0 && !activeJob && (
-            <button
-              type="button"
-              onClick={onRetryFailed}
-              className="px-3 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Retry Failed ({stats.failedCount})</span>
-            </button>
-          )}
         </div>
       </div>
 

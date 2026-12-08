@@ -5,6 +5,7 @@ import { formatBytes, formatDate, resolveMediaUrl, api } from '../services/api.j
 import { PUBLIC_SERVER_URL } from '../utils/apiUrl.js';
 import { useAuth } from '../context/AuthContext.js';
 import { useToast } from './Toast.js';
+import { getSavedDataSaverEnabled, prebufferNextVideo } from '../utils/adaptiveStreaming.js';
 import {
   Film,
   Image as ImageIcon,
@@ -257,10 +258,18 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                   }
                 };
 
+                const handlePrefetch = () => {
+                  if (isVideo) {
+                    void prebufferNextVideo(item, { dataSaverEnabled: getSavedDataSaverEnabled() });
+                  }
+                };
+
                 return (
                   <div
                     key={item.id}
                     onClick={handleClick}
+                    onMouseEnter={handlePrefetch}
+                    onTouchStart={handlePrefetch}
                     className="group relative rounded-xl bg-slate-900 border border-slate-800 overflow-hidden cursor-pointer hover:border-indigo-500/50 hover:shadow-lg transition-all"
                   >
                     <div className="aspect-video w-full bg-slate-950 overflow-hidden relative flex items-center justify-center">
@@ -283,7 +292,11 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                         )
                       ) : isVideo ? (
                         <>
-                          <video src={resolveMediaUrl(item.fileUrl)} preload="metadata" className="w-full h-full object-cover" />
+                          {item.posterUrl ? (
+                            <img src={resolveMediaUrl(item.posterUrl)} alt={item.originalName} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+                          ) : (
+                            <video src={resolveMediaUrl(item.fileUrl)} preload="metadata" muted playsInline className="w-full h-full object-cover" />
+                          )}
                           <div className="absolute inset-0 bg-slate-950/40 group-hover:bg-slate-950/20 flex items-center justify-center transition-colors">
                             <div className="w-8 h-8 rounded-full bg-indigo-600/90 text-white flex items-center justify-center">
                               <Play className="w-4 h-4 ml-0.5 fill-current" />

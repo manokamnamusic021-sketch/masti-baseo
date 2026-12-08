@@ -16,6 +16,7 @@ import {
   getSavedQualitiesForMedia,
   isVideoPendingQuality
 } from '../utils/autoQualityQueue.js';
+import { getSavedDataSaverEnabled, prebufferNextVideo } from '../utils/adaptiveStreaming.js';
 import {
   Film,
   Image as ImageIcon,
@@ -1630,6 +1631,16 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
               <div
                 key={item.id}
                 onClick={handleCardClick}
+                onMouseEnter={() => {
+                  if (isVideo) {
+                    void prebufferNextVideo(item, { dataSaverEnabled: getSavedDataSaverEnabled() });
+                  }
+                }}
+                onTouchStart={() => {
+                  if (isVideo) {
+                    void prebufferNextVideo(item, { dataSaverEnabled: getSavedDataSaverEnabled() });
+                  }
+                }}
                 className={`group relative flex flex-col rounded-2xl bg-slate-900 border overflow-hidden transition-all duration-200 cursor-pointer hover:shadow-xl hover:shadow-indigo-950/40 hover:-translate-y-0.5 ${
                   isSelected
                     ? 'border-indigo-500 ring-2 ring-indigo-500/30'
@@ -1674,10 +1685,19 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                     if (isVideo) {
                       return (
                         <>
-                          {cardFileSrc ? (
+                          {cardPosterSrc ? (
+                            <img
+                              src={cardPosterSrc}
+                              alt={item.originalName}
+                              loading="lazy"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                          ) : cardFileSrc ? (
                             <video
                               src={cardFileSrc}
                               preload="metadata"
+                              muted
+                              playsInline
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             />
                           ) : (
@@ -1742,33 +1762,17 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
 
                   {/* Quality Builder Pill (bottom-left) */}
                   {isVideo && !item.storedName?.startsWith('external_') && (isBuildingThis || (canBuildThis && needsBuild)) && (
-                    <div className="absolute bottom-2.5 left-2.5 z-10 pointer-events-auto">
+                    <div className="absolute bottom-2.5 left-2.5 z-10 pointer-events-none">
                       {isBuildingThis ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-600/95 text-[10px] font-bold text-white shadow-md">
                           <RefreshCw className="w-3 h-3 animate-spin" />
                           <span>{activeQualityJob?.quality} {activeQualityJob?.percent}%</span>
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onBuildVideoQualities?.(item);
-                          }}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold text-white shadow-md transition-colors ${
-                            item.qualityStatus === 'failed'
-                              ? 'bg-rose-600 hover:bg-rose-500'
-                              : 'bg-amber-600 hover:bg-amber-500'
-                          }`}
-                          title={`Build real ${eligibleQualities.join(', ')} MP4 variants`}
-                        >
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-600/90 text-[10px] font-bold text-white shadow-md">
                           <Sparkles className="w-3 h-3" />
-                          <span>
-                            {item.qualityStatus === 'failed'
-                              ? 'Retry Qualities'
-                              : `Build ${eligibleQualities.length}Q`}
-                          </span>
-                        </button>
+                          <span>Auto {eligibleQualities.length}Q</span>
+                        </span>
                       )}
                     </div>
                   )}
@@ -2191,20 +2195,9 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                                 </span>
                               )}
                               {isVideo && !isBuildingThis && canBuildThis && needsBuild && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onBuildVideoQualities?.(item);
-                                  }}
-                                  className={`px-1.5 py-0.2 rounded text-[9px] font-bold shrink-0 transition-colors ${
-                                    item.qualityStatus === 'failed'
-                                      ? 'bg-rose-600/90 hover:bg-rose-500 text-white'
-                                      : 'bg-amber-600/90 hover:bg-amber-500 text-white'
-                                  }`}
-                                >
-                                  {item.qualityStatus === 'failed' ? 'Retry Qualities' : `Build ${eligibleQualities.length}Q`}
-                                </button>
+                                <span className="px-1.5 py-0.2 rounded text-[9px] font-bold shrink-0 bg-purple-600/90 text-white">
+                                  Auto {eligibleQualities.length}Q
+                                </span>
                               )}
                             </div>
                             <div className="flex items-center gap-1.5 mt-0.5">
