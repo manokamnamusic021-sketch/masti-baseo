@@ -1,31 +1,38 @@
 // @ts-nocheck
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback, lazy, Suspense } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext.js';
 import { ToastProvider, useToast } from './components/Toast.js';
 import { Navbar } from './components/Navbar.js';
 import { Sidebar, ActiveTab } from './components/Sidebar.js';
 import { DashboardOverview } from './components/DashboardOverview.js';
-import { MediaLibrary } from './components/MediaLibrary.js';
-import { UploadHub } from './components/UploadHub.js';
-import { ConnectHub } from './components/ConnectHub.js';
-import { AdminConsole } from './components/AdminConsole.js';
-import { UserLoginDisplay } from './components/UserLoginDisplay.js';
-import { WalletAndPayoutsHub } from './components/WalletAndPayoutsHub.js';
-import { WithdrawalRequests } from './components/WithdrawalRequests.js';
-import { MonetizeToolHub } from './components/MonetizeToolHub.js';
-import { AdMobControlPanel } from './components/AdMobControlPanel.js';
-import { SocialChatModal } from './components/SocialChatModal.js';
-import { VideoPlayerModal } from './components/VideoPlayerModal.js';
-import { ImagePreviewModal } from './components/ImagePreviewModal.js';
-import { AudioPlayerModal } from './components/AudioPlayerModal.js';
 import { AuthModal } from './components/AuthModal.js';
-import { ServerConfigModal } from './components/ServerConfigModal.js';
 import { PullToRefresh } from './components/PullToRefresh.js';
 import { AutoQualityBanner } from './components/AutoQualityBanner.js';
 import { MediaFile } from './types.js';
 import { api } from './services/api.js';
 import { countVideoQualityStats, getNextPendingQualityVideo } from './utils/autoQualityQueue.js';
 import { Shield } from 'lucide-react';
+
+const MediaLibrary = lazy(() => import('./components/MediaLibrary.js').then(m => ({ default: m.MediaLibrary })));
+const UploadHub = lazy(() => import('./components/UploadHub.js').then(m => ({ default: m.UploadHub })));
+const ConnectHub = lazy(() => import('./components/ConnectHub.js').then(m => ({ default: m.ConnectHub })));
+const AdminConsole = lazy(() => import('./components/AdminConsole.js').then(m => ({ default: m.AdminConsole })));
+const UserLoginDisplay = lazy(() => import('./components/UserLoginDisplay.js').then(m => ({ default: m.UserLoginDisplay })));
+const WalletAndPayoutsHub = lazy(() => import('./components/WalletAndPayoutsHub.js').then(m => ({ default: m.WalletAndPayoutsHub })));
+const WithdrawalRequests = lazy(() => import('./components/WithdrawalRequests.js').then(m => ({ default: m.WithdrawalRequests })));
+const MonetizeToolHub = lazy(() => import('./components/MonetizeToolHub.js').then(m => ({ default: m.MonetizeToolHub })));
+const AdMobControlPanel = lazy(() => import('./components/AdMobControlPanel.js').then(m => ({ default: m.AdMobControlPanel })));
+const SocialChatModal = lazy(() => import('./components/SocialChatModal.js').then(m => ({ default: m.SocialChatModal })));
+const VideoPlayerModal = lazy(() => import('./components/VideoPlayerModal.js').then(m => ({ default: m.VideoPlayerModal })));
+const ImagePreviewModal = lazy(() => import('./components/ImagePreviewModal.js').then(m => ({ default: m.ImagePreviewModal })));
+const AudioPlayerModal = lazy(() => import('./components/AudioPlayerModal.js').then(m => ({ default: m.AudioPlayerModal })));
+const ServerConfigModal = lazy(() => import('./components/ServerConfigModal.js').then(m => ({ default: m.ServerConfigModal })));
+
+const TabLoadingFallback = () => (
+  <div className="flex items-center justify-center py-16 text-xs text-slate-400">
+    Loading...
+  </div>
+);
 
 function MainLayout() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
@@ -57,7 +64,7 @@ function MainLayout() {
     percent: number;
   } | null>(null);
   const isProcessingQualityRef = useRef(false);
-  const skippedAutoQualityIdsRef = useRef<Set<string>>(new Set());
+  const skippedAutoQualityCooldownRef = useRef<Map<string, number>>(new Map());
 
   const { isAuthenticated, user, isAdmin } = useAuth();
   const { showToast } = useToast();
@@ -136,10 +143,10 @@ function MainLayout() {
         setMedia(prev => prev.map(m => (m.id === updated.id ? updated : m)));
         setSelectedVideo(prev => (prev?.id === updated.id ? updated : prev));
       }
-      skippedAutoQualityIdsRef.current.delete(target.id);
+      skippedAutoQualityCooldownRef.current.delete(target.id);
       return true;
     } catch (err: any) {
-      skippedAutoQualityIdsRef.current.add(target.id);
+      skippedAutoQualityCooldownRef.current.set(target.id, Date.now());
       const refreshed = await api.getMediaById(target.id).catch(() => null);
       if (refreshed?.success && refreshed.data) {
         setMedia(prev => prev.map(m => (m.id === refreshed.data.id ? refreshed.data : m)));
@@ -155,11 +162,17 @@ function MainLayout() {
     }
   }, [showToast]);
 
-  // Browser-only automatic processor for pending Masti Video uploads
+  // Browser/server automatic processor for pending Masti Video uploads
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (!autoQualityEnabled || !isAuthenticated || !user || isProcessingQualityRef.current) return;
-    const next = getNextPendingQualityVideo(media, user, skippedAutoQualityIdsRef.current);
+    const now = Date.now();
+    const activeCooldownIds = new Set<string>();
+    skippedAutoQualityCooldownRef.current.forEach((ts, id) => {
+      if (now - ts < 60_000) activeCooldownIds.add(id);
+      else skippedAutoQualityCooldownRef.current.delete(id);
+    });
+    const next = getNextPendingQualityVideo(media, user, activeCooldownIds);
     if (!next) return;
     void processSingleVideoQuality(next, false);
   }, [autoQualityEnabled, isAuthenticated, user, media, activeQualityJob, processSingleVideoQuality]);
@@ -175,7 +188,7 @@ function MainLayout() {
   };
 
   const handleBuildPendingNow = () => {
-    skippedAutoQualityIdsRef.current.clear();
+    skippedAutoQualityCooldownRef.current.clear();
     const next = getNextPendingQualityVideo(media, user);
     if (next) {
       void processSingleVideoQuality(next, true);
@@ -183,11 +196,10 @@ function MainLayout() {
   };
 
   const handleRetryFailedQualities = async () => {
-    skippedAutoQualityIdsRef.current.clear();
-    const failedTargets = media.filter(m => m.mediaType === 'video' && m.qualityStatus === 'failed');
-    if (failedTargets.length === 0) return;
-    for (const item of failedTargets) {
-      await processSingleVideoQuality(item, true);
+    skippedAutoQualityCooldownRef.current.clear();
+    const next = getNextPendingQualityVideo(media, user);
+    if (next) {
+      await processSingleVideoQuality(next, true);
     }
   };
 
@@ -254,27 +266,35 @@ function MainLayout() {
               />
             )}
 
-            {(activeTab === 'connect' || activeTab === 'easyconnect' || activeTab === 'api') && <ConnectHub />}
+            {(activeTab === 'connect' || activeTab === 'easyconnect' || activeTab === 'api') && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <ConnectHub />
+              </Suspense>
+            )}
 
             {activeTab === 'library' && (
-              <MediaLibrary
-                media={media}
-                loading={loadingMedia}
-                onRefresh={fetchMedia}
-                onSelectVideo={(item) => setSelectedVideo(item)}
-                onSelectImage={(item) => setSelectedImage(item)}
-                onSelectAudio={(item) => setSelectedAudio(item)}
-                onNavigateToUpload={() => setActiveTab('upload')}
-                activeQualityJob={activeQualityJob}
-                onBuildVideoQualities={(item) => void processSingleVideoQuality(item, true)}
-              />
+              <Suspense fallback={<TabLoadingFallback />}>
+                <MediaLibrary
+                  media={media}
+                  loading={loadingMedia}
+                  onRefresh={fetchMedia}
+                  onSelectVideo={(item) => setSelectedVideo(item)}
+                  onSelectImage={(item) => setSelectedImage(item)}
+                  onSelectAudio={(item) => setSelectedAudio(item)}
+                  onNavigateToUpload={() => setActiveTab('upload')}
+                  activeQualityJob={activeQualityJob}
+                  onBuildVideoQualities={(item) => void processSingleVideoQuality(item, true)}
+                />
+              </Suspense>
             )}
 
             {activeTab === 'upload' && (
-              <UploadHub
-                onUploadComplete={fetchMedia}
-                onNavigateToLibrary={() => setActiveTab('library')}
-              />
+              <Suspense fallback={<TabLoadingFallback />}>
+                <UploadHub
+                  onUploadComplete={fetchMedia}
+                  onNavigateToLibrary={() => setActiveTab('library')}
+                />
+              </Suspense>
             )}
 
             {activeTab === 'social' && (
@@ -341,22 +361,40 @@ function MainLayout() {
             )}
 
             {activeTab === 'monetize' && (
-              <MonetizeToolHub onOpenAuth={handleOpenAuth} />
+              <Suspense fallback={<TabLoadingFallback />}>
+                <MonetizeToolHub onOpenAuth={handleOpenAuth} />
+              </Suspense>
             )}
 
             {activeTab === 'admob' && (
-              <AdMobControlPanel standalone onOpenAuth={handleOpenAuth} />
+              <Suspense fallback={<TabLoadingFallback />}>
+                <AdMobControlPanel standalone onOpenAuth={handleOpenAuth} />
+              </Suspense>
             )}
 
-            {activeTab === 'wallet' && <WalletAndPayoutsHub />}
+            {activeTab === 'wallet' && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <WalletAndPayoutsHub />
+              </Suspense>
+            )}
 
-            {activeTab === 'payouts' && <WithdrawalRequests />}
+            {activeTab === 'payouts' && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <WithdrawalRequests />
+              </Suspense>
+            )}
 
-            {activeTab === 'account' && <UserLoginDisplay />}
+            {activeTab === 'account' && (
+              <Suspense fallback={<TabLoadingFallback />}>
+                <UserLoginDisplay />
+              </Suspense>
+            )}
 
             {activeTab === 'admin' && (
               isAuthenticated ? (
-                <AdminConsole onNavigateToPayouts={() => setActiveTab('payouts')} />
+                <Suspense fallback={<TabLoadingFallback />}>
+                  <AdminConsole onNavigateToPayouts={() => setActiveTab('payouts')} />
+                </Suspense>
               ) : (
                 <div className="max-w-xl mx-auto p-6 sm:p-8 bg-slate-900 border border-amber-500/30 rounded-3xl text-center space-y-6 shadow-2xl mt-4">
                   <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center mx-auto text-amber-400 shadow-lg shadow-amber-500/10">
@@ -390,43 +428,59 @@ function MainLayout() {
       </div>
 
       {/* Modals */}
-      <SocialChatModal
-        isOpen={socialModalOpen || activeTab === 'social'}
-        onClose={() => {
-          setSocialModalOpen(false);
-          if (activeTab === 'social') {
-            setActiveTab('library');
-          }
-        }}
-      />
+      {(socialModalOpen || activeTab === 'social') && (
+        <Suspense fallback={null}>
+          <SocialChatModal
+            isOpen={socialModalOpen || activeTab === 'social'}
+            onClose={() => {
+              setSocialModalOpen(false);
+              if (activeTab === 'social') {
+                setActiveTab('library');
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <VideoPlayerModal
-        media={selectedVideo}
-        onClose={() => setSelectedVideo(null)}
-        onMediaUpdated={(updated) => {
-          setMedia(prev => prev.map(m => m.id === updated.id ? updated : m));
-          if (selectedVideo?.id === updated.id) {
-            setSelectedVideo(updated);
-          }
-        }}
-      />
+      {selectedVideo && (
+        <Suspense fallback={null}>
+          <VideoPlayerModal
+            media={selectedVideo}
+            onClose={() => setSelectedVideo(null)}
+            onMediaUpdated={(updated) => {
+              setMedia(prev => prev.map(m => m.id === updated.id ? updated : m));
+              if (selectedVideo?.id === updated.id) {
+                setSelectedVideo(updated);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ImagePreviewModal
-        media={selectedImage}
-        onClose={() => setSelectedImage(null)}
-      />
+      {selectedImage && (
+        <Suspense fallback={null}>
+          <ImagePreviewModal
+            media={selectedImage}
+            onClose={() => setSelectedImage(null)}
+          />
+        </Suspense>
+      )}
 
-      <AudioPlayerModal
-        media={selectedAudio}
-        onClose={() => setSelectedAudio(null)}
-        availableImages={media.filter(m => m.mediaType === 'image')}
-        onMediaUpdated={(updated) => {
-          setMedia(prev => prev.map(m => m.id === updated.id ? updated : m));
-          if (selectedAudio?.id === updated.id) {
-            setSelectedAudio(updated);
-          }
-        }}
-      />
+      {selectedAudio && (
+        <Suspense fallback={null}>
+          <AudioPlayerModal
+            media={selectedAudio}
+            onClose={() => setSelectedAudio(null)}
+            availableImages={media.filter(m => m.mediaType === 'image')}
+            onMediaUpdated={(updated) => {
+              setMedia(prev => prev.map(m => m.id === updated.id ? updated : m));
+              if (selectedAudio?.id === updated.id) {
+                setSelectedAudio(updated);
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <AuthModal
         isOpen={authModalOpen}
@@ -434,11 +488,15 @@ function MainLayout() {
         initialMode={authModalMode}
       />
 
-      <ServerConfigModal
-        isOpen={serverConfigModalOpen}
-        onClose={() => setServerConfigModalOpen(false)}
-        onServerChanged={() => fetchMedia(true)}
-      />
+      {serverConfigModalOpen && (
+        <Suspense fallback={null}>
+          <ServerConfigModal
+            isOpen={serverConfigModalOpen}
+            onClose={() => setServerConfigModalOpen(false)}
+            onServerChanged={() => fetchMedia(true)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
