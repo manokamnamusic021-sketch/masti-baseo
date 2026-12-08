@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { confirmPasswordReset, verifyPasswordResetCode } from "firebase/auth";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
+import { auth } from "@/lib/firebase";
 
 export const Route = createFileRoute("/reset-password")({
   head: () => ({
@@ -21,6 +22,8 @@ function ResetPasswordPage() {
   const navigate = useNavigate();
   const [checking, setChecking] = useState(true);
   const [recoveryReady, setRecoveryReady] = useState(false);
+  const [oobCode, setOobCode] = useState<string | null>(null);
+  const [accountEmail, setAccountEmail] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -29,15 +32,28 @@ function ResetPasswordPage() {
   useEffect(() => {
     let active = true;
     const verifyRecoveryLink = async () => {
-      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-      const isRecoveryLink = hashParams.get("type") === "recovery";
-      const { data, error } = await supabase.auth.getUser();
-      if (!active) return;
-      setRecoveryReady(isRecoveryLink && !error && Boolean(data.user));
-      if (!isRecoveryLink || error || !data.user) {
+      const searchParams = new URLSearchParams(window.location.search);
+      const code = searchParams.get("oobCode");
+      if (!code) {
+        if (!active) return;
+        setRecoveryReady(false);
         setMessage("This password reset link is invalid or has expired. Request a new link from the sign-in window.");
+        setChecking(false);
+        return;
       }
-      setChecking(false);
+      try {
+        const email = await verifyPasswordResetCode(auth, code);
+        if (!active) return;
+        setOobCode(code);
+        setAccountEmail(email);
+        setRecoveryReady(true);
+      } catch {
+        if (!active) return;
+        setRecoveryReady(false);
+        setMessage("This password reset link is invalid or has expired. Request a new link from the sign-in window.");
+      } finally {
+        if (active) setChecking(false);
+      }
     };
     void verifyRecoveryLink();
     return () => {
@@ -47,19 +63,21 @@ function ResetPasswordPage() {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!oobCode) return;
     if (password !== confirmPassword) {
       setMessage("The passwords do not match.");
       return;
     }
     setBusy(true);
-    const { error } = await supabase.auth.updateUser({ password });
-    setBusy(false);
-    if (error) {
-      setMessage(error.message);
-      return;
+    try {
+      await confirmPasswordReset(auth, oobCode, password);
+      setRecoveryReady(false);
+      setMessage("Your Firebase password has been updated. You can return to MastiBase and sign in.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not reset your password.");
+    } finally {
+      setBusy(false);
     }
-    setRecoveryReady(false);
-    setMessage("Your password has been updated. You can return to MastiBase.");
   };
 
   return (
@@ -67,6 +85,9 @@ function ResetPasswordPage() {
       <section className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl sm:p-8">
         <p className="text-xs font-semibold uppercase tracking-wide text-cyan-400">MastiBase account</p>
         <h1 className="mt-3 text-2xl font-bold">Set a new password</h1>
+        {accountEmail ? (
+          <p className="mt-1 text-xs text-slate-400">Resetting password for {accountEmail}</p>
+        ) : null}
         {checking ? (
           <p className="mt-4 text-sm text-slate-300">Checking your reset link…</p>
         ) : recoveryReady ? (
