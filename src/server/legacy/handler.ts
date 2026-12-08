@@ -16,6 +16,8 @@ import {
 } from "./services/uploadSafety";
 import { normalizeStorageKey, parseByteRange } from "./services/videoQuality";
 import {
+  isMediaAutoQualityActive,
+  isServerFfmpegAvailable,
   schedulePendingVideosSweep,
   scheduleServerAutoQuality,
   type ServerStorageBridge,
@@ -36,7 +38,10 @@ const UPLOAD_SECURITY_HEADERS: Record<string, string> = {
 
 const LOCAL_UPLOADS_DIR = "/tmp/mastibase-uploads";
 const LOCAL_STATE_FILE = "/tmp/mastibase_state.json";
+const SUPABASE_READ_CACHE_TTL_MS = 2_000;
 let localHydrated = false;
+let lastSupabaseHydrateAt = 0;
+let lastSupabaseRolesAt = 0;
 let writeTail: Promise<void> = Promise.resolve();
 
 function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -45,12 +50,17 @@ function runWithWriteLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+function isTestRuntime(): boolean {
+  return process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test";
+}
+
 function hasSupabaseAdminEnv(): boolean {
-  if (process.env["VITEST"] === "true" || process.env["NODE_ENV"] === "test") return false;
+  if (isTestRuntime()) return false;
   return Boolean(process.env["SUPABASE_URL"] && process.env["SUPABASE_SERVICE_ROLE_KEY"]);
 }
 
 function persistLocalStateFile() {
+  if (isTestRuntime()) return;
   try {
     const tmpFile = `${LOCAL_STATE_FILE}.tmp.${Date.now()}`;
     fs.writeFileSync(tmpFile, JSON.stringify(db.__snapshot()));
@@ -216,7 +226,8 @@ export async function proxyStorageObject(
   signedUrl: string,
   expectedStorageOrigin: string,
   contentType: string,
-  fetcher: typeof fetch = fetch
+  fetcher: typeof fetch = fetch,
+  cacheControl: string = "private, no-store"
 ): Promise<Response> {
   const notFound = () => Response.json(
     { success: false, error: "Media file not found" },
@@ -262,7 +273,7 @@ export async function proxyStorageObject(
       ...CORS,
       ...UPLOAD_SECURITY_HEADERS,
       "Content-Type": contentType,
-      "Cache-Control": "private, no-store",
+      "Cache-Control": cacheControl,
       "Accept-Ranges": upstream.headers.get("accept-ranges") || "bytes",
     });
     for (const name of ["content-length", "content-range", "etag", "last-modified"]) {
@@ -317,9 +328,14 @@ export async function handleLegacy(request: Request): Promise<Response> {
     }
   }
 
-  const loadDbState = async (): Promise<boolean> => {
+  const loadDbState = async (forceFresh = false): Promise<boolean> => {
     let allowSupabaseWrite = true;
     if (useSupabase && supabaseAdmin) {
+      const now = Date.now();
+      if (!forceFresh && lastSupabaseHydrateAt > 0 && now - lastSupabaseHydrateAt < SUPABASE_READ_CACHE_TTL_MS) {
+        db.__dirty = false;
+        return true;
+      }
       const { data: row, error: loadError } = await supabaseAdmin
         .from("app_state")
         .select("data")
@@ -334,9 +350,10 @@ export async function handleLegacy(request: Request): Promise<Response> {
         if (row?.data) {
           db.__hydrate(row.data);
         }
+        lastSupabaseHydrateAt = Date.now();
       }
     } else {
-      if (!localHydrated) {
+      if (!isTestRuntime() && !localHydrated) {
         localHydrated = true;
         if (fs.existsSync(LOCAL_STATE_FILE)) {
           try {
@@ -352,8 +369,12 @@ export async function handleLegacy(request: Request): Promise<Response> {
     return allowSupabaseWrite;
   };
 
-  const loadAuthRoles = async (): Promise<void> => {
+  const loadAuthRoles = async (forceFresh = false): Promise<void> => {
     if (!useSupabase || !supabaseAdmin) return;
+    const now = Date.now();
+    if (!forceFresh && lastSupabaseRolesAt > 0 && now - lastSupabaseRolesAt < SUPABASE_READ_CACHE_TTL_MS) {
+      return;
+    }
     try {
       const { data: roleRows, error } = await supabaseAdmin
         .from("user_roles")
@@ -368,6 +389,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
         if (row.user_id && row.role) roleByAuthUserId[row.user_id] = row.role;
       }
       db.__applyAuthRoles(roleByAuthUserId);
+      lastSupabaseRolesAt = Date.now();
     } catch (error) {
       console.error("[MastiBase] Failed to load account roles:", error);
       db.__applyAuthRoles({});
@@ -388,8 +410,12 @@ export async function handleLegacy(request: Request): Promise<Response> {
       return Response.json({ success: false, error: "Unsupported or invalid media key" }, { status: 403, headers: CORS });
     }
 
-    await loadDbState();
-    const resolved = resolveMediaForStorageKey(safeKey);
+    await loadDbState(false);
+    let resolved = resolveMediaForStorageKey(safeKey);
+    if (useSupabase && (!resolved.found || resolved.isPrivate)) {
+      await loadDbState(true);
+      resolved = resolveMediaForStorageKey(safeKey);
+    }
     if (!resolved.found) {
       return Response.json(
         { success: false, error: "Media file not found or has been deleted" },
@@ -422,14 +448,19 @@ export async function handleLegacy(request: Request): Promise<Response> {
       }
     }
 
-    const cacheControl = "private, no-store";
+    const isImmutableVariant = !isPrivate && (safeKey.startsWith("qualities/") || safeKey.startsWith("hls/"));
+    const cacheControl = isPrivate
+      ? "private, no-store"
+      : isImmutableVariant
+      ? "public, max-age=86400, immutable"
+      : "public, max-age=3600";
 
     if (useSupabase && bucket) {
       const { data, error } = await bucket.createSignedUrl(safeKey, 60);
       if (error || !data?.signedUrl) {
         return Response.json({ success: false, error: "Media file not found" }, { status: 404, headers: CORS });
       }
-      return proxyStorageObject(request, data.signedUrl, process.env["SUPABASE_URL"] || "", mimeType);
+      return proxyStorageObject(request, data.signedUrl, process.env["SUPABASE_URL"] || "", mimeType, fetch, cacheControl);
     }
 
     const localPath = resolveContainedPath(LOCAL_UPLOADS_DIR, safeKey);
@@ -616,9 +647,16 @@ export async function handleLegacy(request: Request): Promise<Response> {
   const isReadOnly = request.method === "GET" || request.method === "HEAD";
 
   const executeWithDb = async (): Promise<Response> => {
-    const allowSupabaseWrite = await loadDbState();
-    await loadAuthRoles();
-    schedulePendingVideosSweep(storageBridge);
+    const isHlsOrStreamPath =
+      url.pathname.startsWith("/api/v1/hls/") ||
+      url.pathname.startsWith("/api/hls/") ||
+      url.pathname.startsWith("/api/v1/media/stream/") ||
+      url.pathname.startsWith("/api/media/stream/");
+    const allowSupabaseWrite = await loadDbState(!isReadOnly);
+    await loadAuthRoles(!isReadOnly);
+    if (!isHlsOrStreamPath) {
+      schedulePendingVideosSweep(storageBridge);
+    }
 
     const req: any = {
       method: request.method,
@@ -673,7 +711,9 @@ export async function handleLegacy(request: Request): Promise<Response> {
         const bytes = await readUploadBuffer(name);
         return new TextDecoder().decode(bytes);
       },
-      _scheduleAutoQuality: (mediaId: string) => scheduleServerAutoQuality(mediaId, storageBridge),
+      _scheduleAutoQuality: (mediaId: string, opts?: { force?: boolean }) => scheduleServerAutoQuality(mediaId, storageBridge, opts),
+      _isServerAutoQualityAvailable: () => isServerFfmpegAvailable(),
+      _isServerAutoQualityActive: (mediaId: string) => isMediaAutoQualityActive(mediaId),
       _sweepPendingAutoQuality: () => schedulePendingVideosSweep(storageBridge),
     };
     const res = createRes();
@@ -715,6 +755,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
             .from("app_state")
             .upsert({ id: 1, data: db.__snapshot() as any, updated_at: new Date().toISOString() });
           if (error) console.error("[MastiBase] Failed to save data:", error.message);
+          else lastSupabaseHydrateAt = Date.now();
         }
       } else {
         persistLocalStateFile();

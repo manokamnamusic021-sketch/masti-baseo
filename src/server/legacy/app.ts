@@ -21,7 +21,7 @@ const PORT = 3000;
 
 // Helper to build API Root Discovery Payload
 const getApiRootDiscovery = (req: express.Request) => {
-  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-baseo.lovable.app';
   const admob = db.getAdMobConfig();
   const stats = db.getStats();
 
@@ -152,9 +152,16 @@ app.post(['/api/v1/admob', '/api/admob'], authenticate, requireAdmin, (req, res)
 
 const UPDATED_FILES_CATEGORIES = {
   routing_and_types: [
+    'src/routes/__root.tsx',
     'src/routes/index.tsx',
+    'src/routes/reset-password.tsx',
+    'src/legacy-app/App.tsx',
     'src/legacy-app/types.ts',
+    'src/legacy-app/context/CloudAuthContext.tsx',
     'src/legacy-app/services/api.ts',
+    'src/legacy-app/services/wasmVideoEncoding.ts',
+    'src/legacy-app/utils/apiUrl.ts',
+    'src/legacy-app/utils/autoQualityQueue.ts',
   ],
   frontend_admin_and_connect: [
     'src/legacy-app/components/MonetizeToolHub.tsx',
@@ -162,16 +169,32 @@ const UPDATED_FILES_CATEGORIES = {
     'src/legacy-app/components/CreatorChallengesManager.tsx',
     'src/legacy-app/components/ConnectHub.tsx',
     'src/legacy-app/components/EasyConnectWizard.tsx',
+    'src/legacy-app/components/ApiDocsAndKeys.tsx',
+    'src/legacy-app/components/CloudinaryStyleConnectModal.tsx',
+    'src/legacy-app/components/UserLoginDisplay.tsx',
+    'src/legacy-app/components/AutoQualityBanner.tsx',
+    'src/legacy-app/components/DashboardOverview.tsx',
+    'src/legacy-app/components/MediaLibrary.tsx',
+    'src/legacy-app/components/VideoPlayerModal.tsx',
   ],
   backend_routes_and_db: [
     'src/server/legacy/db.ts',
+    'src/server/legacy/handler.ts',
+    'src/server/legacy/app.ts',
+    'src/server/legacy/routes/auth.ts',
     'src/server/legacy/routes/admin.ts',
     'src/server/legacy/routes/social.ts',
     'src/server/legacy/routes/challenges.ts',
-    'src/server/legacy/app.ts',
+    'src/server/legacy/routes/media.ts',
+    'src/server/legacy/routes/videos.ts',
+    'src/server/legacy/services/serverAutoQuality.ts',
   ],
   tests: [
     'src/server/legacy/services/creatorChallenge.test.ts',
+    'src/server/legacy/services/serverAutoQuality.test.ts',
+    'src/server/legacy/services/socialPersistence.test.ts',
+    'src/server/legacy/services/videoQuality.test.ts',
+    'src/legacy-app/utils/apiUrl.test.ts',
   ],
 };
 
@@ -217,7 +240,7 @@ app.get(['/api/v1/download-updates', '/api/download-updates'], authenticate, req
 
 // JSON list of all updated files with per-file download links
 app.get(['/api/v1/updated-files', '/api/updated-files'], authenticate, requireAdmin, (req, res) => {
-  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-basen.lovable.app';
+  const baseUrl = getTrustedBaseUrl(req) || 'https://masti-baseo.lovable.app';
   const files = Array.from(ALLOWED_UPDATE_FILES).map((filePath) => ({
     path: filePath,
     downloadUrl: `${baseUrl}/api/download-updates?file=${encodeURIComponent(filePath)}`,
