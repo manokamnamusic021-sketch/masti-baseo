@@ -106,14 +106,38 @@ function formatFirebaseAuthError(error: unknown, fallback: string): string {
   }
 }
 
+const EXPLICIT_LOGOUT_KEY = "mb_explicit_logout";
+
+function readInitialSession(): { user: User | null; token: string | null } {
+  if (typeof window === "undefined") return { user: null, token: null };
+  try {
+    if (window.localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1") {
+      return { user: null, token: null };
+    }
+    const rawUser = window.localStorage.getItem("mb_user");
+    const savedToken = window.localStorage.getItem("mb_token") || window.localStorage.getItem("mb_api_key");
+    if (rawUser && savedToken) {
+      const parsedUser = JSON.parse(rawUser) as User;
+      if (parsedUser && typeof parsedUser === "object" && parsedUser.id) {
+        return { user: parsedUser, token: savedToken };
+      }
+    }
+  } catch {
+    // Ignore malformed cached session
+  }
+  return { user: null, token: null };
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialSession = readInitialSession();
+  const [user, setUser] = useState<User | null>(initialSession.user);
+  const [token, setToken] = useState<string | null>(initialSession.token);
+  const [loading, setLoading] = useState(() => !Boolean(initialSession.user && initialSession.token));
   const explicitAuthInProgressRef = useRef(false);
 
   const persistSession = useCallback((authToken: string, sessionUser: User) => {
     if (typeof window !== "undefined") {
+      window.localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
       window.localStorage.setItem("mb_token", authToken);
       window.localStorage.setItem("mb_user", JSON.stringify(sessionUser));
       if (sessionUser.apiKey) {
@@ -194,7 +218,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         });
         const payload = await readAuthResponse(response);
         if (response.ok && payload.success && payload.user) {
-          persistSession(authToken, payload.user);
+          persistSession(payload.token || authToken, payload.user);
           return "ok";
         }
         if (response.status === 401 || response.status === 403) return "unauthorized";
@@ -226,6 +250,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
         if (!active) return;
         if (explicitAuthInProgressRef.current) return;
+        const wasExplicitlyLoggedOut =
+          typeof window !== "undefined" && window.localStorage.getItem(EXPLICIT_LOGOUT_KEY) === "1";
+        if (wasExplicitlyLoggedOut) {
+          if (active) setLoading(false);
+          return;
+        }
         if (firebaseUser) {
           void (async () => {
             const syncResult = await syncFirebaseUserWithBackend(firebaseUser);
@@ -239,10 +269,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           })();
         } else {
           void (async () => {
+            const savedToken = typeof window !== "undefined" ? window.localStorage.getItem("mb_token") : null;
             const apiKey = typeof window !== "undefined" ? window.localStorage.getItem("mb_api_key") : null;
-            if (apiKey) {
-              setToken(apiKey);
-              await fetchCurrentUserStatus(apiKey, true);
+            const primaryCred = savedToken || apiKey;
+            if (primaryCred) {
+              const status = await fetchCurrentUserStatus(primaryCred, true);
+              if (status === "unauthorized") {
+                if (apiKey && apiKey !== primaryCred) {
+                  const fallbackStatus = await fetchCurrentUserStatus(apiKey, true);
+                  if (fallbackStatus === "unauthorized" && active) {
+                    clearSession(false);
+                  }
+                } else if (active) {
+                  clearSession(false);
+                }
+              }
             } else {
               clearSession(false);
             }
@@ -380,6 +421,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const updateSessionUser = (updatedUser: User, nextToken?: string) => {
     if (typeof window !== "undefined") {
+      window.localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
       if (nextToken) {
         window.localStorage.setItem("mb_token", nextToken);
         setToken(nextToken);
@@ -391,6 +433,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = () => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
+    }
     clearSession(true);
     void signOut(auth);
   };
@@ -400,8 +445,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await syncFirebaseUserWithBackend(auth.currentUser, undefined, false);
       return;
     }
-    const apiKey = typeof window !== "undefined" ? window.localStorage.getItem("mb_api_key") : null;
-    if (apiKey) await fetchCurrentUserStatus(apiKey, true);
+    const savedCred =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem("mb_token") || window.localStorage.getItem("mb_api_key")
+        : null;
+    if (savedCred) await fetchCurrentUserStatus(savedCred, true);
   };
 
   const isAdmin = user?.role === "admin";
