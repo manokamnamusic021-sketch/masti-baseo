@@ -29,18 +29,17 @@ export function isVideoPendingQuality(item: MediaFile, actor?: AutoQualityActor 
   if (item.mediaType !== 'video') return false;
   if (item.storedName?.startsWith('external_')) return false;
   if (!canManageVideoQuality(item, actor)) return false;
-  if (item.qualityStatus === 'failed') return false;
   if (item.width && item.height && Math.min(item.width, item.height) < 260) return false;
 
   const eligible = getEligibleQualitiesForMedia(item);
   if (eligible.length === 0) return false;
 
   const files = item.qualityFiles || {};
-  const missingAny = eligible.some(q => !files[q]);
+  const hlsFiles = item.hlsFiles || {};
+  const missingAny = eligible.some(q => !files[q] || !hlsFiles[q]?.playlist);
   if (item.qualityStatus === 'ready' && !missingAny) return false;
-  if (item.qualityStatus === 'ready' && Object.keys(files).length > 0 && !missingAny) return false;
 
-  return missingAny || item.qualityStatus === 'pending' || !item.qualityStatus;
+  return missingAny || item.qualityStatus === 'pending' || item.qualityStatus === 'failed' || !item.qualityStatus;
 }
 
 export function getNextPendingQualityVideo(
@@ -57,12 +56,10 @@ export function countVideoQualityStats(media: MediaFile[], actor?: AutoQualityAc
   );
   let readyCount = 0;
   let pendingCount = 0;
-  let failedCount = 0;
+  const failedCount = 0;
 
   for (const item of manageableVideos) {
-    if (item.qualityStatus === 'failed') {
-      failedCount++;
-    } else if (isVideoPendingQuality(item, actor)) {
+    if (isVideoPendingQuality(item, actor)) {
       pendingCount++;
     } else {
       readyCount++;
