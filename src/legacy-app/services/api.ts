@@ -110,10 +110,63 @@ export interface MediaFilterParams {
 }
 
 export const api = {
+  triggerAutoQuality: async (mediaId: string): Promise<{
+    success: boolean;
+    serverEncoderAvailable?: boolean;
+    scheduled?: boolean;
+    active?: boolean;
+    data?: MediaFile;
+  }> => {
+    const res = await apiFetch(`/api/v1/media/${encodeURIComponent(mediaId)}/auto-quality`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+    });
+    return parseSafeJson(res);
+  },
+
   generateQualities: async (media: MediaFile, source?: Blob, onProgress?: (progress: { quality: string; percent: number }) => void) => {
-    const { encodeVideoQualities } = await import('./videoEncoding');
     const latestRes = await api.getMediaById(media.id).catch(() => null);
-    const activeMedia = latestRes?.success && latestRes.data ? latestRes.data : media;
+    let activeMedia: MediaFile = latestRes?.success && latestRes.data ? latestRes.data : media;
+
+    // 1. Prefer server-side FFmpeg auto-encoding when supported (encodes all eligible MP4 + HLS variants reliably)
+    try {
+      const serverKick = await api.triggerAutoQuality(activeMedia.id).catch(() => null);
+      if (serverKick?.success && serverKick.serverEncoderAvailable) {
+        if (serverKick.data) activeMedia = serverKick.data;
+        const maxPolls = 60; // ~90s
+        for (let i = 0; i < maxPolls; i++) {
+          const w = activeMedia.width || 0;
+          const h = activeMedia.height || 0;
+          const eligible = w > 0 && h > 0
+            ? (['260p', '360p', '460p', '720p', '1080p'] as const).filter(q => Math.min(w, h) >= parseInt(q, 10))
+            : (['260p', '360p', '460p', '720p', '1080p'] as const);
+          const qFiles = activeMedia.qualityFiles || {};
+          const hFiles = activeMedia.hlsFiles || {};
+          const completedQualities = eligible.filter(q => Boolean(qFiles[q] && hFiles[q]?.playlist));
+          const nextPending = eligible.find(q => !qFiles[q] || !hFiles[q]?.playlist) || eligible[eligible.length - 1] || '1080p';
+          const pct = eligible.length > 0 ? Math.min(99, Math.round((completedQualities.length / eligible.length) * 100)) : 50;
+          onProgress?.({ quality: nextPending, percent: pct });
+
+          if (eligible.length > 0 && completedQualities.length >= eligible.length) {
+            onProgress?.({ quality: eligible[eligible.length - 1] || '1080p', percent: 100 });
+            return activeMedia;
+          }
+          if (activeMedia.qualityStatus === 'ready' && w > 0 && h > 0 && completedQualities.length === eligible.length) {
+            return activeMedia;
+          }
+
+          await new Promise(r => setTimeout(r, 1500));
+          const polled = await api.getMediaById(activeMedia.id).catch(() => null);
+          if (polled?.success && polled.data) {
+            activeMedia = polled.data;
+          }
+        }
+      }
+    } catch {
+      // Fall back seamlessly to browser encoding below
+    }
+
+    const { encodeVideoQualities } = await import('./videoEncoding');
     const original = source || await (async () => {
       const response = await apiFetch(`/api/v1/media/stream/${activeMedia.id}?quality=auto`);
       if (!response.ok) throw new Error('Original video download nahi hua.');
@@ -160,8 +213,10 @@ export const api = {
       if (!response.ok || !data.success) throw new Error(data.error || 'Quality status save nahi hua.');
       return data.data;
     } catch (error) {
+      const refreshedAfterErr = await api.getMediaById(activeMedia.id).catch(() => null);
+      const hasAnySaved = Boolean(refreshedAfterErr?.data?.qualityFiles && Object.keys(refreshedAfterErr.data.qualityFiles).length > 0);
       await apiFetch(`/api/v1/media/${activeMedia.id}/quality-status`, {
-        method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ status: 'failed' }),
+        method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ status: hasAnySaved ? 'pending' : 'failed' }),
       }).catch(() => undefined);
       throw error;
     }
