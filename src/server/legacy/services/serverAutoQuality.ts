@@ -135,6 +135,11 @@ async function probeVideoWithFfprobe(filePath: string): Promise<{
   };
 }
 
+function isMissingSourceError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return /(?:media file not found|not found in cloud storage|object not found|enoent|no such file)/i.test(msg);
+}
+
 export async function processPendingMediaQualitiesNow(
   mediaId: string,
   storage: ServerStorageBridge
@@ -151,7 +156,20 @@ export async function processPendingMediaQualitiesNow(
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-autoq-'));
   try {
-    const sourceBytes = await storage.readUploadBuffer(initial.storedName);
+    let sourceBytes: Uint8Array;
+    try {
+      sourceBytes = await storage.readUploadBuffer(initial.storedName);
+    } catch (readErr: any) {
+      if (isMissingSourceError(readErr)) {
+        missingSourceIds.set(mediaId, Date.now());
+        if (initial.qualityStatus !== 'failed') {
+          await storage.patchMediaRecord(mediaId, { qualityStatus: 'failed' }).catch(() => undefined);
+        }
+        return false;
+      }
+      throw readErr;
+    }
+    missingSourceIds.delete(mediaId);
     if (!sourceBytes || sourceBytes.byteLength < 64 || sourceBytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
       return false;
     }
@@ -337,19 +355,31 @@ export async function processPendingMediaQualitiesNow(
       }
     }
 
+    const finalRecord = db.getMediaById(mediaId) || initial;
+    const allComplete = eligible.every((q) =>
+      Boolean(
+        finalRecord.qualityFiles?.[q] &&
+          finalRecord.hlsFiles?.[q]?.playlist &&
+          Array.isArray(finalRecord.hlsFiles?.[q]?.segments) &&
+          finalRecord.hlsFiles[q].segments.length > 0
+      )
+    );
+
     await storage.patchMediaRecord(mediaId, {
       width,
       height,
       duration,
       sourceShortSide,
-      qualityStatus: completedCount > 0 ? 'ready' : 'failed',
+      qualityStatus: allComplete ? 'ready' : completedCount > 0 ? 'pending' : 'failed',
       ...(completedCount > 0 ? { hlsStatus: 'ready' } : {}),
     });
 
     return completedCount > 0;
   } catch (err: any) {
     console.warn(`[MastiBase] Server auto-quality job failed for ${mediaId}:`, err?.message || err);
-    await storage.patchMediaRecord(mediaId, { qualityStatus: 'failed' }).catch(() => undefined);
+    const latest = db.getMediaById(mediaId);
+    const hasSome = Boolean(latest?.qualityFiles && Object.keys(latest.qualityFiles).length > 0);
+    await storage.patchMediaRecord(mediaId, { qualityStatus: hasSome ? 'pending' : 'failed' }).catch(() => undefined);
     return false;
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
@@ -357,10 +387,17 @@ export async function processPendingMediaQualitiesNow(
 }
 
 const queuedOrActiveIds = new Set<string>();
-const sweptMediaIds = new Set<string>();
+const lastAttemptAt = new Map<string, number>();
+const missingSourceIds = new Map<string, number>();
 const pendingQueue: Array<{ mediaId: string; storage: ServerStorageBridge }> = [];
 let workerActive = false;
 let lastSweepAt = 0;
+const RETRY_COOLDOWN_MS = 60_000;
+const MISSING_SOURCE_COOLDOWN_MS = 15 * 60_000;
+
+export function isMediaAutoQualityActive(mediaId: string): boolean {
+  return Boolean(mediaId && queuedOrActiveIds.has(mediaId));
+}
 
 function drainQueue(): void {
   if (workerActive) return;
@@ -371,6 +408,7 @@ function drainQueue(): void {
     .catch(() => false)
     .finally(() => {
       queuedOrActiveIds.delete(next.mediaId);
+      lastAttemptAt.set(next.mediaId, Date.now());
       workerActive = false;
       if (pendingQueue.length > 0) {
         setTimeout(drainQueue, 50);
@@ -385,8 +423,21 @@ export function scheduleServerAutoQuality(
 ): boolean {
   if (!mediaId || !isServerFfmpegAvailable()) return false;
   if (isTestRuntime() && !options?.force) return false;
-  sweptMediaIds.delete(mediaId);
   if (queuedOrActiveIds.has(mediaId)) return true;
+
+  if (!options?.force) {
+    const prevMissing = missingSourceIds.get(mediaId) || 0;
+    if (prevMissing > 0 && Date.now() - prevMissing < MISSING_SOURCE_COOLDOWN_MS) {
+      return false;
+    }
+    const prevAttempt = lastAttemptAt.get(mediaId) || 0;
+    if (prevAttempt > 0 && Date.now() - prevAttempt < RETRY_COOLDOWN_MS) {
+      return false;
+    }
+  } else {
+    lastAttemptAt.delete(mediaId);
+    missingSourceIds.delete(mediaId);
+  }
 
   queuedOrActiveIds.add(mediaId);
   pendingQueue.push({ mediaId, storage });
@@ -402,7 +453,7 @@ export function schedulePendingVideosSweep(
   if (isTestRuntime() && !options?.force) return false;
 
   const now = Date.now();
-  if (!options?.force && now - lastSweepAt < 30_000) {
+  if (!options?.force && now - lastSweepAt < 15_000) {
     return false;
   }
   lastSweepAt = now;
@@ -411,19 +462,30 @@ export function schedulePendingVideosSweep(
   const videos = db.getAllMedia({ mediaType: 'video' });
   for (const item of videos) {
     if (!item || !item.storedName || item.storedName.startsWith('external_')) continue;
-    if (item.qualityStatus === 'failed') continue;
-    if (!options?.force && sweptMediaIds.has(item.id)) continue;
+    if (queuedOrActiveIds.has(item.id)) continue;
+
+    if (!options?.force) {
+      const prevMissing = missingSourceIds.get(item.id) || 0;
+      if (prevMissing > 0 && now - prevMissing < MISSING_SOURCE_COOLDOWN_MS) continue;
+      const prevAttempt = lastAttemptAt.get(item.id) || 0;
+      if (prevAttempt > 0 && now - prevAttempt < RETRY_COOLDOWN_MS) continue;
+    }
 
     const eligible = item.width && item.height
       ? REAL_QUALITY_LEVELS.filter((q) => Boolean(computeVariantDimensions(item.width!, item.height!, q)))
       : [...REAL_QUALITY_LEVELS];
-    const hasMissingQuality =
+    const hasMissingQualityOrHls =
       eligible.length > 0 &&
-      eligible.some((q) => !item.qualityFiles?.[q] || !item.hlsFiles?.[q]?.playlist);
+      eligible.some(
+        (q) =>
+          !item.qualityFiles?.[q] ||
+          !item.hlsFiles?.[q]?.playlist ||
+          !Array.isArray(item.hlsFiles?.[q]?.segments) ||
+          item.hlsFiles[q].segments.length === 0
+      );
 
-    if (item.qualityStatus === 'pending' || !item.qualityStatus || hasMissingQuality) {
+    if (item.qualityStatus === 'pending' || item.qualityStatus === 'failed' || !item.qualityStatus || hasMissingQualityOrHls) {
       if (scheduleServerAutoQuality(item.id, storage, options)) {
-        sweptMediaIds.add(item.id);
         scheduledAny = true;
       }
     }
