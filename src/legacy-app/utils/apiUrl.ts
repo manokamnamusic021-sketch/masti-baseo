@@ -7,7 +7,7 @@
  * 3. Default fallback to current host / origin (relative paths)
  */
 
-export const PUBLIC_SERVER_URL = 'https://masti-basen.lovable.app';
+export const PUBLIC_SERVER_URL = 'https://masti-baseo.lovable.app';
 export const DEFAULT_MASTI_CLOUD_URL = PUBLIC_SERVER_URL;
 export const DEFAULT_MASTI_API_KEY = '';
 export const MASTER_ADMIN_EMAIL = '';
@@ -16,7 +16,9 @@ const isStaleOrDeadHost = (url: string): boolean => {
   const lower = url.toLowerCase();
   return (
     lower.includes('://masti-base.lovable.app') ||
+    lower.includes('://masti-basen.lovable.app') ||
     lower.includes('.replit.app') ||
+    lower.includes('.replit.dev') ||
     lower.includes('rajkalifacts')
   );
 };
