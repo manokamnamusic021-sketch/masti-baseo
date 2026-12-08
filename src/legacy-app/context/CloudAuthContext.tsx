@@ -3,11 +3,29 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { supabase } from "@/integrations/supabase/client";
-import { lovable } from "@/integrations/lovable";
+import {
+  createUserWithEmailAndPassword,
+  getRedirectResult,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from "firebase/auth";
+import {
+  analyticsPromise,
+  auth,
+  firebasePersistenceReady,
+  googleProvider,
+} from "@/lib/firebase";
 import type { User } from "../types.js";
 import { fetchWithOriginFallback } from "../utils/apiUrl.js";
 
@@ -36,7 +54,9 @@ interface AuthContextType {
 
 type AuthApiResponse = {
   success?: boolean;
+  token?: string;
   user?: User;
+  recoveredAccount?: boolean;
   error?: string;
 };
 
@@ -50,10 +70,47 @@ async function readAuthResponse(response: Response): Promise<AuthApiResponse> {
   }
 }
 
+function formatFirebaseAuthError(error: unknown, fallback: string): string {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code || "")
+    : "";
+  const message = error instanceof Error ? error.message : String(error || "");
+
+  switch (code) {
+    case "auth/invalid-email":
+      return "Please enter a valid email address.";
+    case "auth/user-disabled":
+      return "This Firebase account has been disabled.";
+    case "auth/user-not-found":
+    case "auth/wrong-password":
+    case "auth/invalid-credential":
+      return "Invalid email or password.";
+    case "auth/email-already-in-use":
+      return "An account with this email already exists in Firebase. Please sign in instead.";
+    case "auth/weak-password":
+      return "Password must be at least 6 characters long.";
+    case "auth/too-many-requests":
+      return "Too many attempts. Please wait a moment and try again.";
+    case "auth/network-request-failed":
+      return "Network error while contacting Firebase Authentication.";
+    case "auth/popup-closed-by-user":
+      return "Google sign-in popup was closed before completing.";
+    case "auth/popup-blocked":
+      return "Popup was blocked by your browser. Please allow popups for this site.";
+    case "auth/unauthorized-domain":
+      return `This domain (${typeof window !== "undefined" ? window.location.hostname : ""}) is not authorized in Firebase Console → Authentication → Settings → Authorized domains.`;
+    case "auth/operation-not-allowed":
+      return "Email/Password or Google sign-in is not enabled in Firebase Console → Authentication → Sign-in method.";
+    default:
+      return message || fallback;
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const explicitAuthInProgressRef = useRef(false);
 
   const persistSession = useCallback((authToken: string, sessionUser: User) => {
     if (typeof window !== "undefined") {
@@ -78,6 +135,51 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setToken(null);
     setUser(null);
   }, []);
+
+  const syncFirebaseUserWithBackend = useCallback(
+    async (
+      firebaseUser: FirebaseUser,
+      overrideName?: string,
+      forceRefreshToken = false,
+    ): Promise<AuthActionResult & { user?: User; token?: string }> => {
+      try {
+        const firebaseIdToken = await firebaseUser.getIdToken(forceRefreshToken);
+        const response = await fetchWithOriginFallback("/api/auth/firebase-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            firebaseIdToken,
+            firebaseUid: firebaseUser.uid,
+            email: firebaseUser.email || undefined,
+            name: overrideName || firebaseUser.displayName || undefined,
+            avatarUrl: firebaseUser.photoURL || undefined,
+            phoneNumber: firebaseUser.phoneNumber || undefined,
+          }),
+        });
+        const payload = await readAuthResponse(response);
+        if (response.ok && payload.success && payload.user) {
+          const authToken = payload.token || firebaseIdToken;
+          persistSession(authToken, payload.user);
+          return {
+            success: true,
+            ...(payload.recoveredAccount !== undefined ? { recoveredAccount: payload.recoveredAccount } : {}),
+            user: payload.user,
+            token: authToken,
+          };
+        }
+        return {
+          success: false,
+          error: payload.error || "Could not sync Firebase account with MastiBase.",
+        };
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : "Failed to contact MastiBase server.",
+        };
+      }
+    },
+    [persistSession],
+  );
 
   const fetchCurrentUserStatus = useCallback(
     async (authToken: string, silent = false): Promise<"ok" | "unauthorized" | "error"> => {
@@ -107,97 +209,134 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    let unsubscribe = () => {};
 
-    const { data } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.access_token) {
-        if (typeof window !== "undefined") {
-          window.localStorage.setItem("mb_token", session.access_token);
-        }
-        setToken(session.access_token);
-        queueMicrotask(() => {
-          if (active) void fetchCurrentUserStatus(session.access_token, true);
-        });
-      } else if (event === "SIGNED_OUT") {
-        clearSession(true);
-      }
-    });
+    void analyticsPromise;
 
     const initialize = async () => {
       try {
-        const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-        if (!active) return;
-        if (!sessionError && sessionData.session) {
-          const { data: userData, error: userError } = await supabase.auth.getUser();
-          if (!userError && userData.user) {
-            const authToken = sessionData.session.access_token;
-            setToken(authToken);
-            if (typeof window !== "undefined") window.localStorage.setItem("mb_token", authToken);
-            const status = await fetchCurrentUserStatus(authToken, true);
-            if (status === "unauthorized" && active) setUser(null);
-          } else {
-            clearSession(true);
-            await supabase.auth.signOut();
-          }
-        } else {
-          const apiKey = typeof window !== "undefined" ? window.localStorage.getItem("mb_api_key") : null;
-          if (apiKey) {
-            setToken(apiKey);
-            await fetchCurrentUserStatus(apiKey, true);
-          } else {
-            clearSession(false);
-          }
-        }
-      } finally {
-        if (active) setLoading(false);
+        await firebasePersistenceReady;
+        await getRedirectResult(auth).catch(() => null);
+      } catch {
+        // Ignore persistence / redirect initialization warnings
       }
+
+      if (!active) return;
+
+      unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+        if (!active) return;
+        if (explicitAuthInProgressRef.current) return;
+        if (firebaseUser) {
+          void (async () => {
+            const syncResult = await syncFirebaseUserWithBackend(firebaseUser);
+            if (!syncResult.success && active) {
+              const savedToken = typeof window !== "undefined" ? window.localStorage.getItem("mb_token") : null;
+              if (savedToken) {
+                await fetchCurrentUserStatus(savedToken, true);
+              }
+            }
+            if (active) setLoading(false);
+          })();
+        } else {
+          void (async () => {
+            const apiKey = typeof window !== "undefined" ? window.localStorage.getItem("mb_api_key") : null;
+            if (apiKey) {
+              setToken(apiKey);
+              await fetchCurrentUserStatus(apiKey, true);
+            } else {
+              clearSession(false);
+            }
+            if (active) setLoading(false);
+          })();
+        }
+      });
     };
 
     void initialize();
     return () => {
       active = false;
-      data.subscription.unsubscribe();
+      unsubscribe();
     };
-  }, [clearSession, fetchCurrentUserStatus]);
+  }, [clearSession, fetchCurrentUserStatus, syncFirebaseUserWithBackend]);
 
   const login = async (email: string, password: string): Promise<AuthActionResult> => {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password,
-    });
-    if (error) return { success: false, error: error.message };
-    if (!data.session) return { success: false, error: "Your sign-in session could not be started." };
-    const status = await fetchCurrentUserStatus(data.session.access_token);
-    return status === "ok"
-      ? { success: true }
-      : { success: false, error: "Signed in, but your MastiBase account could not be loaded. Please try again." };
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) {
+      return { success: false, error: "Email and password are required." };
+    }
+    explicitAuthInProgressRef.current = true;
+    try {
+      await firebasePersistenceReady;
+      const credential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      const syncResult = await syncFirebaseUserWithBackend(credential.user, undefined, true);
+      if (!syncResult.success) {
+        if (syncResult.error?.toLowerCase().includes("verified email") && !credential.user.emailVerified) {
+          await sendEmailVerification(credential.user).catch(() => undefined);
+          return {
+            success: false,
+            error: "Please verify your email via the verification link sent to your inbox, then sign in again.",
+          };
+        }
+        return {
+          success: false,
+          error: syncResult.error || "Check your email and password.",
+        };
+      }
+      return {
+        success: true,
+        ...(syncResult.recoveredAccount !== undefined ? { recoveredAccount: syncResult.recoveredAccount } : {}),
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: formatFirebaseAuthError(error, "Check your email and password."),
+      };
+    } finally {
+      explicitAuthInProgressRef.current = false;
+    }
   };
 
   const register = async (name: string, email: string, password: string): Promise<AuthActionResult> => {
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = name.trim() || cleanEmail.split("@")[0] || "Masti Creator";
-    const { data, error } = await supabase.auth.signUp({
-      email: cleanEmail,
-      password,
-      options: {
-        data: { name: cleanName },
-        ...(typeof window !== "undefined" ? { emailRedirectTo: window.location.origin } : {}),
-      },
-    });
-    if (error) return { success: false, error: error.message };
-    if (!data.session) return { success: true, pendingConfirmation: true };
-    const status = await fetchCurrentUserStatus(data.session.access_token);
-    return status === "ok"
-      ? { success: true }
-      : { success: false, error: "Account created, but your MastiBase account could not be loaded." };
+    if (!cleanEmail || !password) {
+      return { success: false, error: "Name, email, and password are required." };
+    }
+    explicitAuthInProgressRef.current = true;
+    try {
+      await firebasePersistenceReady;
+      const credential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      await updateProfile(credential.user, { displayName: cleanName }).catch(() => undefined);
+      const syncResult = await syncFirebaseUserWithBackend(credential.user, cleanName, true);
+      if (!syncResult.success) {
+        return {
+          success: false,
+          error: syncResult.error || "Firebase account created, but your MastiBase profile could not be loaded.",
+        };
+      }
+      return { success: true };
+    } catch (error) {
+      return {
+        success: false,
+        error: formatFirebaseAuthError(error, "Could not create your Firebase account."),
+      };
+    } finally {
+      explicitAuthInProgressRef.current = false;
+    }
   };
 
   const sendPasswordReset = async (email: string): Promise<AuthActionResult> => {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail) return { success: false, error: "Enter your email address first." };
-    const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-      redirectTo: `${window.location.origin}/reset-password`,
-    });
-    return error ? { success: false, error: error.message } : { success: true };
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      return { success: true };
+    } catch (error) {
+      return {
+        success: false,
+        error: formatFirebaseAuthError(error, "Could not send a Firebase password reset email."),
+      };
+    }
   };
 
   const recoverDeletedFirebaseAccount = async (
@@ -207,26 +346,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   ): Promise<AuthActionResult> => sendPasswordReset(email);
 
   const signInWithFirebaseGoogle = async (): Promise<AuthActionResult> => {
-    const result = await lovable.auth.signInWithOAuth("google", {
-      redirect_uri: window.location.origin,
-      extraParams: { prompt: "select_account" },
-    });
-    if (result.error) return { success: false, error: result.error.message };
-    if (result.redirected) return { success: true };
-
-    const { data: sessionData, error } = await supabase.auth.getSession();
-    if (error || !sessionData.session) {
-      return { success: false, error: error?.message || "Google sign-in did not return a session." };
+    explicitAuthInProgressRef.current = true;
+    try {
+      await firebasePersistenceReady;
+      const credential = await signInWithPopup(auth, googleProvider);
+      const syncResult = await syncFirebaseUserWithBackend(credential.user, undefined, true);
+      if (!syncResult.success) {
+        return {
+          success: false,
+          error: syncResult.error || "Signed in with Google, but your MastiBase account could not be loaded.",
+        };
+      }
+      return {
+        success: true,
+        ...(syncResult.recoveredAccount !== undefined ? { recoveredAccount: syncResult.recoveredAccount } : {}),
+      };
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: unknown }).code || "")
+        : "";
+      if (code === "auth/popup-blocked" && typeof window !== "undefined" && window.self === window.top) {
+        await signInWithRedirect(auth, googleProvider);
+        return { success: true };
+      }
+      return {
+        success: false,
+        error: formatFirebaseAuthError(error, "Could not complete Firebase Google sign-in."),
+      };
+    } finally {
+      explicitAuthInProgressRef.current = false;
     }
-    const status = await fetchCurrentUserStatus(sessionData.session.access_token);
-    return status === "ok"
-      ? { success: true }
-      : { success: false, error: "Signed in, but your MastiBase account could not be loaded." };
   };
 
   const updateSessionUser = (updatedUser: User, nextToken?: string) => {
-    void nextToken;
     if (typeof window !== "undefined") {
+      if (nextToken) {
+        window.localStorage.setItem("mb_token", nextToken);
+        setToken(nextToken);
+      }
       window.localStorage.setItem("mb_user", JSON.stringify(updatedUser));
       if (updatedUser.apiKey) window.localStorage.setItem("mb_api_key", updatedUser.apiKey);
     }
@@ -235,16 +392,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = () => {
     clearSession(true);
-    void supabase.auth.signOut();
+    void signOut(auth);
   };
 
   const refreshUser = async () => {
-    const { data: sessionData } = await supabase.auth.getSession();
-    if (sessionData.session) {
-      const { data: userData, error } = await supabase.auth.getUser();
-      if (!error && userData.user) {
-        await fetchCurrentUserStatus(sessionData.session.access_token, true);
-      }
+    if (auth.currentUser) {
+      await syncFirebaseUserWithBackend(auth.currentUser, undefined, false);
       return;
     }
     const apiKey = typeof window !== "undefined" ? window.localStorage.getItem("mb_api_key") : null;
