@@ -429,6 +429,7 @@ export async function handleLegacy(request: Request): Promise<Response> {
       let authorized = verifySignedUploadToken(safeKey, signedToken, tokenVersion, mediaId);
 
       if (!authorized) {
+        await loadAuthRoles(true);
         const apiKey = request.headers.get("x-api-key") || url.searchParams.get("apiKey") || url.searchParams.get("api_key");
         const authHeader = request.headers.get("authorization");
         const tokenOrKey = apiKey?.trim() || (authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "");

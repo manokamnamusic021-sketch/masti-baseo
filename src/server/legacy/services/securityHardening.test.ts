@@ -287,6 +287,26 @@ describe('Full Security Hardening Verification Suite', () => {
         expect(loc).toContain('?st=');
         const segRes = await handleLegacy(new Request(`https://test.local${loc}`));
         expect(segRes.status).toBe(200);
+
+        const adminToken = jwt.sign(
+          { id: ADMIN_ID, email: ADMIN_EMAIL, role: 'admin' },
+          getJwtSecret(),
+          { expiresIn: '1h' }
+        );
+        const adminPrivateFetch = await handleLegacy(
+          new Request('https://test.local/uploads/priv_a_secret_test.mp4', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        );
+        expect(adminPrivateFetch.status).toBe(200);
+
+        db.__applyAuthRoles({});
+        const formerAdminFetch = await handleLegacy(
+          new Request('https://test.local/uploads/priv_a_secret_test.mp4', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          })
+        );
+        expect(formerAdminFetch.status).toBe(403);
       } finally {
         for (const f of [pubFile, privFile, privSeg]) {
           if (fs.existsSync(f)) fs.unlinkSync(f);

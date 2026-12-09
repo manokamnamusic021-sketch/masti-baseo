@@ -81,6 +81,8 @@ interface DatabaseSchema {
   challenge_view_events: ChallengeViewEvent[];
   wallet_transactions: WalletTransaction[];
   revoked_api_keys?: string[];
+  revoked_internal_sessions?: Array<{ tokenHash: string; expiresAt: number }>;
+  deleted_auth_user_ids?: string[];
   admob_config?: AdMobConfig;
 }
 
@@ -107,6 +109,8 @@ class Database {
     challenge_view_events: [],
     wallet_transactions: [],
     revoked_api_keys: [],
+    revoked_internal_sessions: [],
+    deleted_auth_user_ids: [],
     admob_config: {
       appId: 'ca-app-pub-3940256099942544~3347511713',
       bannerAdUnitId: 'ca-app-pub-3940256099942544/6300978111',
@@ -191,6 +195,8 @@ class Database {
           creator_challenge_progress: Array.isArray(parsed.creator_challenge_progress) ? parsed.creator_challenge_progress : [],
           challenge_view_events: Array.isArray(parsed.challenge_view_events) ? parsed.challenge_view_events : [],
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
+          revoked_internal_sessions: Array.isArray(parsed.revoked_internal_sessions) ? parsed.revoked_internal_sessions : [],
+          deleted_auth_user_ids: Array.isArray(parsed.deleted_auth_user_ids) ? parsed.deleted_auth_user_ids : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
         this.isLoaded = true;
@@ -227,6 +233,8 @@ class Database {
           creator_challenge_progress: Array.isArray(parsed.creator_challenge_progress) ? parsed.creator_challenge_progress : [],
           challenge_view_events: Array.isArray(parsed.challenge_view_events) ? parsed.challenge_view_events : [],
           wallet_transactions: Array.isArray(parsed.wallet_transactions) ? parsed.wallet_transactions : [],
+          revoked_internal_sessions: Array.isArray(parsed.revoked_internal_sessions) ? parsed.revoked_internal_sessions : [],
+          deleted_auth_user_ids: Array.isArray(parsed.deleted_auth_user_ids) ? parsed.deleted_auth_user_ids : [],
           admob_config: parsed.admob_config ? { ...this.data.admob_config, ...parsed.admob_config } : this.data.admob_config
         };
         this.isLoaded = true;
@@ -278,6 +286,14 @@ class Database {
     }
     if (!Array.isArray(this.data.revoked_api_keys)) {
       this.data.revoked_api_keys = [];
+      changed = true;
+    }
+    if (!Array.isArray(this.data.revoked_internal_sessions)) {
+      this.data.revoked_internal_sessions = [];
+      changed = true;
+    }
+    if (!Array.isArray(this.data.deleted_auth_user_ids)) {
+      this.data.deleted_auth_user_ids = [];
       changed = true;
     }
     const owner = this.data.users.find(
@@ -535,6 +551,35 @@ class Database {
       this.persist();
     }
     return user;
+  }
+
+  isDeletedAuthUser(authUserId: string): boolean {
+    const normalizedId = String(authUserId || '').trim().toLowerCase();
+    return Boolean(normalizedId && this.data.deleted_auth_user_ids?.some(id => String(id).toLowerCase() === normalizedId));
+  }
+
+  isInternalSessionTokenRevoked(tokenHash: string): boolean {
+    const normalizedHash = String(tokenHash || '').trim();
+    const now = Date.now();
+    return Boolean(normalizedHash && this.data.revoked_internal_sessions?.some(
+      session => session.tokenHash === normalizedHash && Number(session.expiresAt) > now
+    ));
+  }
+
+  revokeInternalSessionToken(tokenHash: string, expiresAt: number): void {
+    const normalizedHash = String(tokenHash || '').trim();
+    const validExpiry = Number(expiresAt);
+    if (!normalizedHash || !Number.isFinite(validExpiry) || validExpiry <= Date.now()) return;
+    const activeSessions = (this.data.revoked_internal_sessions || []).filter(
+      session => Number(session.expiresAt) > Date.now() && session.tokenHash !== normalizedHash
+    );
+    activeSessions.push({ tokenHash: normalizedHash, expiresAt: validExpiry });
+    this.data.revoked_internal_sessions = activeSessions;
+    this.persist();
+  }
+
+  isDeletedAuthUserId(authUserId: string): boolean {
+    return this.isDeletedAuthUser(authUserId);
   }
 
   __snapshot(preserveLegacyRoles = process.env['VITEST'] === 'true') {
@@ -1594,12 +1639,17 @@ class Database {
     const initialUsersLen = this.data.users.length;
     const initialMediaLen = this.data.media_files.length;
     const removedUserIds: string[] = [];
+    const deletedAuthUserIds = new Set(
+      (this.data.deleted_auth_user_ids || []).map(id => String(id || '').trim().toLowerCase()).filter(Boolean)
+    );
 
     this.data.users = this.data.users.filter(u => {
       const drop = matchesUser(u.id, u.email) || Boolean(u.firebaseUid && allAliases.has(u.firebaseUid.toLowerCase()));
       if (drop && u.id) removedUserIds.push(u.id);
+      if (drop && u.authUserId) deletedAuthUserIds.add(u.authUserId.toLowerCase());
       return !drop;
     });
+    this.data.deleted_auth_user_ids = Array.from(deletedAuthUserIds);
 
     const removedMediaIds = new Set<string>();
     const matchedOrphans = new Set<string>();

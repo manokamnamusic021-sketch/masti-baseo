@@ -3,10 +3,19 @@ import { Router, Response } from '../shims/express';
 import bcrypt from 'bcryptjs';
 import jwt from '../shims/jsonwebtoken';
 import { db } from '../db';
-import { AuthenticatedRequest, authenticate, optionalAuth, getJwtSecret, getTrustedBaseUrl } from '../middleware/auth';
+import { AuthenticatedRequest, authenticate, optionalAuth, getJwtSecret, getTrustedBaseUrl, revokeInternalAuthToken } from '../middleware/auth';
 import { verifyFirebaseIdToken } from '../services/firebaseVerify';
 
 const router = Router();
+
+router.post('/logout', authenticate, (req: AuthenticatedRequest, res: Response) => {
+  const authorization = req.headers.authorization;
+  const rawToken = typeof authorization === 'string' && authorization.startsWith('Bearer ')
+    ? authorization.slice(7).trim()
+    : '';
+  if (rawToken) revokeInternalAuthToken(rawToken);
+  return res.json({ success: true, message: 'Signed out successfully.' });
+});
 
 // Register new user (strictly standard 'user' role, never 'admin')
 router.post('/register', (req, res) => {

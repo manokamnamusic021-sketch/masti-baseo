@@ -180,6 +180,31 @@ afterEach(() => {
 });
 
 describe('Security isolation, payout protection & Firebase deleted-account recovery', () => {
+  it('revokes a signed-in session token when the account signs out', async () => {
+    await withIsolatedDb(async () => {
+      const token = signUserToken({ id: CREATOR_A_ID, email: CREATOR_A_EMAIL, role: 'user' });
+      const auth = { Authorization: `Bearer ${token}` };
+
+      expect((await callApp('GET', '/api/v1/media/med_a_own', auth)).status).toBe(200);
+      expect((await callApp('POST', '/api/auth/logout', auth)).status).toBe(200);
+      expect((await callApp('GET', '/api/v1/media/med_a_own', auth)).status).toBe(401);
+    });
+  });
+
+  it('retains a deleted hosted account ID so its active sign-in cannot be remapped', async () => {
+    await withIsolatedDb(async () => {
+      const hostedAuthId = 'hosted-auth-user-deleted';
+      expect(db.__linkAuthUser(CREATOR_A_ID, hostedAuthId)?.authUserId).toBe(hostedAuthId);
+
+      const result = db.bulkDeleteUsers([CREATOR_A_ID]);
+
+      expect(result.deletedIds).toContain(CREATOR_A_ID);
+      expect(db.findUserByEmail(CREATOR_A_EMAIL)).toBeUndefined();
+      expect(db.isDeletedAuthUser(hostedAuthId)).toBe(true);
+      expect(db.isDeletedAuthUser('different-hosted-auth-user')).toBe(false);
+    });
+  });
+
   it('blocks unauthenticated callers from admin, payouts, keys, quick-key, AdMob POST, and wallets', async () => {
     await withIsolatedDb(async () => {
       const checks = await Promise.all([

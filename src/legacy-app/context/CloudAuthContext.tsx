@@ -433,6 +433,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = () => {
+    if (token) {
+      void fetchWithOriginFallback('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => undefined);
+    }
     if (typeof window !== "undefined") {
       window.localStorage.setItem(EXPLICIT_LOGOUT_KEY, "1");
     }

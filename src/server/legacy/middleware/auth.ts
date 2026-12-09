@@ -193,7 +193,33 @@ export function verifyInternalAuthToken(rawToken: string): boolean {
       email?: string;
       firebaseUid?: string;
     };
-    return Boolean(decoded?.id || decoded?.email || decoded?.firebaseUid);
+    return Boolean(
+      (decoded?.id || decoded?.email || decoded?.firebaseUid) &&
+      !db.isInternalSessionTokenRevoked(getInternalSessionTokenHash(rawToken))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getInternalSessionTokenHash(token: string): string {
+  return bytesToHex(sha256(new TextEncoder().encode(`mastibase-session:${token}`)));
+}
+
+export function revokeInternalAuthToken(rawToken: string): boolean {
+  if (!rawToken || typeof rawToken !== 'string') return false;
+  try {
+    const decoded = jwt.verify(rawToken, getJwtSecret()) as {
+      id?: string;
+      email?: string;
+      firebaseUid?: string;
+      exp?: number;
+    };
+    if (!(decoded?.id || decoded?.email || decoded?.firebaseUid) || !Number.isFinite(decoded.exp)) {
+      return false;
+    }
+    db.revokeInternalSessionToken(getInternalSessionTokenHash(rawToken), Number(decoded.exp) * 1000);
+    return true;
   } catch {
     return false;
   }
@@ -253,6 +279,7 @@ async function resolveCloudAuthUser(token: string): Promise<User | undefined> {
   const { data, error } = await supabaseAdmin.auth.getUser(token);
   const authUser = data.user;
   if (error || !authUser?.email || !(authUser.email_confirmed_at || authUser.confirmed_at)) return undefined;
+  if (db.isDeletedAuthUser(authUser.id)) return undefined;
 
   const displayName = typeof authUser.user_metadata?.name === 'string'
     ? authUser.user_metadata.name
@@ -287,6 +314,8 @@ export async function resolveUserFromAuth(tokenOrKey: string): Promise<User | un
     if (user) return user;
     return undefined;
   }
+
+  if (db.isInternalSessionTokenRevoked(getInternalSessionTokenHash(tokenOrKey))) return undefined;
 
   // 2. Verify a hosted account token and map its verified email to the existing app identity.
   if (isCloudAuthToken(tokenOrKey)) {
