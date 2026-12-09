@@ -1,6 +1,7 @@
 # Migration roadmap
 
 - [ ] Resolve the selected security findings; reward verification and private-link policy await owner approval.
+- [x] Verify Cloud persistence for uploaded video files and app data without changing features; URL-imported videos remain source links.
 - [x] Inspect the archive and exclude its `.env` and unfiltered records.
 - [x] Copy the existing MastiBase interface, API/server code, and video-encoder assets without changing the product design.
 - [x] Create the app-state store and private upload bucket in Lovable Cloud.
